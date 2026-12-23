@@ -73,6 +73,9 @@ public class QQBindMod {
         event.enqueueWork(() -> {
             ServerProviderHolder.setProvider(new NeoForgeServerProvider());
             QQBindConfig.load();
+            LOGGER.info("QQBind 配置状态: officialSelected={} whitelist={} configLoadFailed={}",
+                    QQBindConfig.isOfficialBindingSelected(), QQBindConfig.ENABLE_WHITELIST_CHECK,
+                    QQBindConfig.getLoadError() != null);
 
             try {
                 PlayerActivityManager.init();
@@ -80,17 +83,27 @@ public class QQBindMod {
                 LOGGER.error("初始化 PlayerActivityManager 失败", e);
             }
 
-            bindingManager = BindingBootstrap.start(() -> {
-                DataStorage storage;
-                if ("local".equalsIgnoreCase(QQBindConfig.STORAGE_MODE)) {
-                    storage = new JsonStorage();
-                    LOGGER.info("Using local JsonStorage.");
-                } else {
-                    storage = new RemoteStorage();
-                    LOGGER.info("Using RemoteStorage with TiDB.");
-                }
-                return storage;
-            });
+            try {
+                bindingManager = BindingBootstrap.start(() -> {
+                    DataStorage storage;
+                    if ("local".equalsIgnoreCase(QQBindConfig.STORAGE_MODE)) {
+                        storage = new JsonStorage();
+                        LOGGER.info("Using local JsonStorage.");
+                    } else {
+                        storage = new RemoteStorage();
+                        LOGGER.info("Using RemoteStorage with TiDB.");
+                    }
+                    return storage;
+                });
+            } catch (Throwable error) {
+                bindingManager = null;
+                LOGGER.error("绑定运行时启动异常，登录校验不可用: {}", error.toString());
+            }
+            LOGGER.info("绑定配置状态: platform={}, whitelistCheck={}, configLoadFailed={}",
+                    QQBindConfig.isOfficialBindingSelected() ? "qq_official"
+                            : QQBindConfig.isLegacyBindingEnabled() ? "onebot" : "unavailable",
+                    QQBindConfig.ENABLE_WHITELIST_CHECK, QQBindConfig.getLoadError() != null);
+            LOGGER.info("绑定运行时状态: {}", BindingBootstrap.statusSummary());
 
             webServer = new WebServer(bindingManager);
             webServer.start();

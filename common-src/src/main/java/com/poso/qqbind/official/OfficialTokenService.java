@@ -1,7 +1,6 @@
 package com.poso.qqbind.official;
 
 import com.google.gson.*;
-import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.*;
@@ -53,11 +52,10 @@ public final class OfficialTokenService {
     private String recoveryCursor;
 
     public OfficialTokenService(OfficialScope scope, OfficialModState store, CenterInspector center) {
-        this(scope, store, center, Clock.systemUTC(), secureCodes());
+        this(scope, store, center, Clock.systemUTC(), secureCodes(scope.serverId()));
     }
-    private static Supplier<String> secureCodes() {
-        SecureRandom random = new SecureRandom();
-        return () -> String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
+    private static Supplier<String> secureCodes(String serverId) {
+        return () -> OfficialBindingCode.randomCode(serverId);
     }
     OfficialTokenService(OfficialScope scope, OfficialModState store, CenterInspector center,
                          Clock clock, Supplier<String> codeSource) {
@@ -101,8 +99,8 @@ public final class OfficialTokenService {
         if (liveCodes.size() + retiredCodes.size() >= 1000) throw new OfficialException("LIMIT_EXCEEDED");
         String code = null;
         for (int attempt = 0; attempt < 64; attempt++) {
-            String next = codeSource.get();
-            if (next == null || !next.matches("[0-9]{6}")) throw new OfficialException("INVALID_INPUT");
+            String next = OfficialBindingCode.normalize(codeSource.get());
+            if (next == null) throw new OfficialException("INVALID_INPUT");
             if (!liveCodes.containsKey(next) && !retiredCodes.containsKey(next)) { code = next; break; }
         }
         if (code == null) throw new OfficialException("LIMIT_EXCEEDED");
@@ -144,8 +142,9 @@ public final class OfficialTokenService {
     }
 
     private Live valid(String code) {
-        if (code == null || !code.matches("[0-9]{6}")) throw new OfficialException("INVALID_INPUT");
-        Live live = liveCodes.get(code);
+        String normalized = OfficialBindingCode.normalize(code);
+        if (normalized == null) throw new OfficialException("INVALID_INPUT");
+        Live live = liveCodes.get(normalized);
         if (live == null || !usable(live, clock.instant())) {
             drop(live);
             throw new OfficialException("TOKEN_INVALID");
@@ -190,7 +189,7 @@ public final class OfficialTokenService {
         OfficialScope.uuid(generation);
         OfficialScope.identifier(userId);
         if (!OfficialScope.key(gameKey).equals(gameKey)) throw new OfficialException("INVALID_INPUT");
-        if (code == null || !code.matches("[0-9]{6}")) throw new OfficialException("INVALID_INPUT");
+        if (!OfficialBindingCode.isValid(code)) throw new OfficialException("INVALID_INPUT");
         synchronized (this) {
             JsonObject existing = store.snapshot().getAsJsonObject("reservations").getAsJsonObject(operationId);
             if (existing != null) {

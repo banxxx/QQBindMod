@@ -24,8 +24,13 @@ public final class OfficialJdbcTransactions implements OfficialCenterMutations.S
     private final OfficialScope scope;
     private final OfficialJdbcCenter.Connections connections;
     private final OfficialJdbcCenter validator;
+    private final OfficialSchemaCache schema;
     public OfficialJdbcTransactions(OfficialScope scope,OfficialJdbcCenter.Connections connections) {
-        this.scope=Objects.requireNonNull(scope); this.connections=Objects.requireNonNull(connections); this.validator=new OfficialJdbcCenter(scope,connections);
+        this(scope,connections,null);
+    }
+    OfficialJdbcTransactions(OfficialScope scope,OfficialJdbcCenter.Connections connections,OfficialSchemaCache schema) {
+        this.scope=Objects.requireNonNull(scope); this.connections=Objects.requireNonNull(connections); this.schema=schema;
+        this.validator=new OfficialJdbcCenter(scope,connections,schema);
     }
     static OfficialException sqlError(SQLException e) {
         return new OfficialException(switch(e.getErrorCode()) {
@@ -43,11 +48,14 @@ public final class OfficialJdbcTransactions implements OfficialCenterMutations.S
             // Never turn a read-only connection into a writer or use autocommit.
             if (connection == null || connection.isReadOnly() || connection.getAutoCommit()
                     || connection.getTransactionIsolation() != Connection.TRANSACTION_REPEATABLE_READ) throw new OfficialException("NOT_SUPPORTED");
-            OfficialCenterSchema.inspect(connection,true);
+            validator.inspect(connection,true);
             T result=work.run(new Tx(connection)); committing=true; connection.commit(); return result;
         } catch (OfficialException e) { if (committing) throw new OfficialException("RESULT_UNKNOWN"); throw e; }
-        catch (SQLException e) { if (committing) throw new OfficialException("RESULT_UNKNOWN"); throw sqlError(e); }
-        catch (Exception e) { throw new OfficialException(committing ? "RESULT_UNKNOWN" : "STORAGE_ERROR"); }
+        catch (SQLException e) {
+            if (schema != null) schema.invalidate();
+            if (committing) throw new OfficialException("RESULT_UNKNOWN"); throw sqlError(e);
+        }
+        catch (Exception e) { if (schema != null) schema.invalidate(); throw new OfficialException(committing ? "RESULT_UNKNOWN" : "STORAGE_ERROR"); }
         finally {
             if (connection != null) try { connection.rollback(); } catch (Exception ignored) { }
             OfficialJdbcConnections.close(connection);

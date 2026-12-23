@@ -56,7 +56,7 @@ QQBindMod 支持三种存储模式，两个平台分别在自己的段里配置�
 注意：
 
 - `storageMode: local` 时不能把 `allowCenterSync` 设为 `true`。
-- 官方 `hybrid` / `remote` 仍会在本地保留镜像状态，中心库负责同步；本地状态目录默认 `qqbind/official`。
+- 官方 `hybrid` / `remote` 仍会在本地保留镜像状态，中心库负责同步；本地状态目录默认 `config/qqbind/official`。
 - 官方运行期字段（缓存、重试、`allowCenterSync` 等）修改后需要完整停启。
 
 ## 数据库要求
@@ -79,9 +79,9 @@ QQBindMod 支持三种存储模式，两个平台分别在自己的段里配置�
 | 平台 | 默认位置 |
 | --- | --- |
 | OneBot | `config/qqbind/bindings.json`（由 `dataFilePath` 控制） |
-| QQ 官方 | `qqbind/official/<environmentId>/<serverId>/<sha256(bindingGroupId)>/`；`local` 模式末尾再追加 `local/` |
+| QQ 官方 | `config/qqbind/official/<environmentId>/<serverId>/<sha256(bindingGroupId)>/`；`local` 模式末尾再追加 `local/` |
 
-官方路径由 `dataDirectory` 控制，默认是工作目录下的 `qqbind/official`，不能指向工作目录之外。
+官方路径由 `dataDirectory` 控制，默认是工作目录下的 `config/qqbind/official`，不能指向工作目录之外；旧版 `qqbind/official` 会在首次启动时自动迁移到新位置。
 
 ## 安全建议
 

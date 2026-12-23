@@ -3,6 +3,7 @@ package com.poso.qqbind.official;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.poso.qqbind.QQBindConfig;
+import java.io.IOException;
 import java.nio.file.*;
 import java.sql.Driver;
 import java.util.HashSet;
@@ -11,12 +12,15 @@ import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Concrete hybrid core assembly with actual configuration/source leases.
  * The same on-demand I/O worker serves login codes and the local online-effect outbox.
  * Startup opens no database connection.
  */
 public final class OfficialRuntimeSession implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(OfficialRuntimeSession.class);
     /** 正常维护节奏：成功完成后仍按旧行为每 2 秒检查一次，避免影响绑定/在线效果。 */
     private static final long NORMAL_MAINTENANCE_NANOS = 2_000_000_000L;
     /** 维护失败后的退避倍数；实际间隔 = dbRetryIntervalSeconds × 倍数，最高 300 秒。 */
@@ -45,6 +49,9 @@ public final class OfficialRuntimeSession implements AutoCloseable {
     private OfficialTokenApi api;
     private OfficialJdbcCenter.Connections reads;
     private OfficialJdbcCenter.Connections writes;
+    private OfficialConnectionPool readPool;
+    private OfficialConnectionPool writePool;
+    private OfficialSchemaCache schemaCache;
     private OfficialNativeAdmin nativeAdmin;
     private OfficialMirrorService mirror;
     private OfficialLocalAuthority local;
@@ -74,9 +81,19 @@ public final class OfficialRuntimeSession implements AutoCloseable {
             Path next=base;
             if (Files.isSymbolicLink(base)) throw new OfficialException("STORAGE_ERROR");
             for (Path segment : base.relativize(directory)) { next=next.resolve(segment); if (Files.isSymbolicLink(next)) throw new OfficialException("STORAGE_ERROR"); }
-            // A persistent fresh=true flag must NEVER recreate a missing primary
-            // in an existing directory after an earlier successful installation.
-            boolean create=settings.createFresh() && !Files.exists(directory,LinkOption.NOFOLLOW_LINKS);
+            migrateLegacyStateDirectory(base, settings);
+            // 首次部署或切换 storageMode 时，作用域目录可能还不存在：自动创建初始状态，
+            // 不再要求手动 createFreshState=true 再重启两次。目录存在但主文件缺失
+            // （数据丢失/损坏）且不是失败初始化残留时，仍保持拒绝，保留防误重建底线。
+            boolean exists = Files.exists(directory, LinkOption.NOFOLLOW_LINKS);
+            // 显式 createFreshState=true 仍保持“只在目录不存在时初始化”，避免误重建；
+            // 普通启动则允许首次部署/切模式自动初始化，并自愈只剩锁文件的失败残留。
+            boolean create = settings.createFresh()
+                    ? !exists
+                    : (!exists || uninitializedStateDirectory(directory));
+            if (create && !settings.createFresh()) {
+                LOGGER.warn("官方状态目录未初始化，自动创建初始状态: {}", directory);
+            }
             state=new OfficialModState(directory,settings.scope(),create,settings.mode().equals("local") ? "local" : "center");
             if (settings.mode().equals("local")) {
                 mirror=new OfficialMirrorService(settings.scope(),state,null,onGameThread);
@@ -84,10 +101,16 @@ public final class OfficialRuntimeSession implements AutoCloseable {
             } else {
                 source=new OfficialMirrorAuthority(settings.scope(),state,scope -> registry.acquire(this,scope),onGameThread);
                 mirror=source.mirror();
-                reads=registry.connections(this,settings,driver,OfficialJdbcConnections.Access.READ_ONLY);
-                writes=registry.connections(this,settings,driver,OfficialJdbcConnections.Access.READ_WRITE);
+                var rawReads=registry.connections(this,settings,driver,OfficialJdbcConnections.Access.READ_ONLY);
+                var rawWrites=registry.connections(this,settings,driver,OfficialJdbcConnections.Access.READ_WRITE);
+                readPool=new OfficialConnectionPool(rawReads,() -> active());
+                writePool=new OfficialConnectionPool(rawWrites,() -> active());
+                schemaCache=new OfficialSchemaCache();
+                var schema=new OfficialSchemaBootstrap(writePool,() -> registry.active(this),settings.allowCenterSync());
+                reads=() -> { schema.ensureReady(); return readPool.open(); };
+                writes=() -> { schema.ensureReady(); return writePool.open(); };
             }
-            OfficialJdbcCenter center=local==null ? new OfficialJdbcCenter(settings.scope(),reads) : null;
+            OfficialJdbcCenter center=local==null ? new OfficialJdbcCenter(settings.scope(),reads,schemaCache) : null;
             tokens=new OfficialTokenService(settings.scope(),state,id -> {
                 try (var ignored=registry.acquire(this,settings.scope())) { return local==null ? center.find(id) : local.find(id); }
             });
@@ -96,16 +119,16 @@ public final class OfficialRuntimeSession implements AutoCloseable {
             loginCodes = new OfficialLoginCodes(tokens, this::mayIssueCodeFast, this::issueLoginCodeOnIo, notifyGame);
             effects = new OfficialEffectQueue(mirror);
             OfficialNativeAdmin.Repository repository=new OfficialNativeAdmin.Repository() {
-                public com.google.gson.JsonArray rows() { return local==null ? source.snapshots(reads).load().rows() : local.rows(); }
+                public com.google.gson.JsonArray rows() { return local==null ? source.snapshots(reads,schemaCache).load().rows() : local.rows(); }
                 public JsonObject operation(String id) { return local==null ? center.readOperation(id) : local.operation(id); }
                 public OfficialCenterMutations mutations(OfficialCenterMutations.PolicyGuard guard) {
-                    return new OfficialCenterMutations(settings.scope(),local==null ? new OfficialJdbcTransactions(settings.scope(),writes) : local,guard);
+                    return new OfficialCenterMutations(settings.scope(),local==null ? new OfficialJdbcTransactions(settings.scope(),writes,schemaCache) : local,guard);
                 }
                 public void committed(JsonObject operation) { refreshSnapshotOnIo(); }
                 public com.google.gson.JsonArray operations() { if (local==null) throw new OfficialException("NOT_SUPPORTED"); return local.operations(); }
             };
             nativeAdmin = new OfficialNativeAdmin(settings.scope(),settings.revision(),repository);
-            bindings=new OfficialBindingApi(settings,repository,tokens,this::bindingReadyOnIo);
+            bindings=new OfficialBindingApi(settings,repository,tokens,this::requireBindingReady,this::bindingReadyOnIo);
             commands=new OfficialCommandService(settings.scope(),mirror,new OfficialCommandService.Executor() {
                 public String execute(String action,String payload,BooleanSupplier active) { return commandExecutor.execute(action,payload,active); }
                 public JsonObject takeOutput() { return commandExecutor.takeOutput(); }
@@ -191,12 +214,59 @@ public final class OfficialRuntimeSession implements AutoCloseable {
     public void refreshSnapshotOnIo() {
         if (onGameThread.getAsBoolean()) throw new OfficialException("NOT_SUPPORTED");
         try (var ignored=registry.acquire(this,settings.scope())) {
-            if (local==null) source.merge(source.snapshots(reads).load());
+            if (local==null) source.merge(source.snapshots(reads,schemaCache).load());
             else local.acknowledgeOnIo();
             snapshotReady = true;
             nextSnapshotRefresh=System.nanoTime()+settings.cacheTtlSeconds()*1_000_000_000L;
         }
     }
+    /**
+     * 旧版本默认把官方状态放在工作目录下的 qqbind/official。
+     * 新默认目录在 config/qqbind/official；首次启动时若旧目录存在且新目录不存在，
+     * 整体迁移旧目录并清理空的 qqbind 父目录。迁移失败则保持失败关闭，避免静默创建空状态。
+     */
+    private static void migrateLegacyStateDirectory(Path base, OfficialRuntimeSettings settings) {
+        if (!OfficialRuntimeSettings.DEFAULT_DATA_DIRECTORY.equals(settings.dataDirectory())) return;
+        Path legacy = base.resolve(OfficialRuntimeSettings.LEGACY_DATA_DIRECTORY).normalize();
+        Path target = base.resolve(OfficialRuntimeSettings.DEFAULT_DATA_DIRECTORY).normalize();
+        if (!legacy.startsWith(base) || !target.startsWith(base)) throw new OfficialException("STORAGE_ERROR");
+        if (!Files.isDirectory(legacy, LinkOption.NOFOLLOW_LINKS)) return;
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            LOGGER.warn("检测到旧官方状态目录与新目录并存，保留两者不自动合并: {} 与 {}", legacy, target);
+            return;
+        }
+        try {
+            Files.createDirectories(target.getParent());
+            try {
+                Files.move(legacy, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(legacy, target);
+            }
+            LOGGER.info("已将官方状态目录迁移到配置目录: {} -> {}", legacy, target);
+            Path parent = legacy.getParent();
+            if (parent != null && !parent.equals(base)) {
+                try { Files.deleteIfExists(parent); }
+                catch (DirectoryNotEmptyException ignored) { }
+            }
+        } catch (Exception e) {
+            LOGGER.warn("官方状态目录迁移失败，停止启动以避免丢失原状态: {}", e.toString());
+            throw new OfficialException("STORAGE_ERROR");
+        }
+    }
+
+    /** 目录不存在，或只剩上次失败留下的锁/临时文件时，视为尚未初始化。 */
+    private static boolean uninitializedStateDirectory(Path directory) {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return false;
+        try (var entries = Files.list(directory)) {
+            return entries.allMatch(p -> {
+                String name = p.getFileName().toString();
+                return name.equals("official-state.lock") || name.startsWith(".official-state-");
+            });
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private boolean mayIssueCodeFast(String gameId) {
         return active() && settings.whitelistCheck() && snapshotReady && mirror.mayIssueCodeFast(gameId);
     }
@@ -281,7 +351,11 @@ public final class OfficialRuntimeSession implements AutoCloseable {
             boolean failed = false;
             if (!snapshotReady || local==null && System.nanoTime()-nextSnapshotRefresh>=0) {
                 try { refreshSnapshotOnIo(); }
-                catch (RuntimeException ignoredSnapshot) { failed = true; }
+                catch (RuntimeException ignoredSnapshot) {
+                    failed = true;
+                    LOGGER.warn("官方绑定快照刷新失败: {}",
+                            ignoredSnapshot instanceof OfficialException o ? o.code() : ignoredSnapshot.getClass().getSimpleName());
+                }
             }
             // A center outage must not stall effects from this scope's durable mirror.
             try { effects.captureOnIo(); } catch (RuntimeException ignoredOnline) { failed = true; }
@@ -313,6 +387,8 @@ public final class OfficialRuntimeSession implements AutoCloseable {
             maintenanceFailures = failed ? Math.min(maintenanceFailures + 1, 1000) : 0;
         } catch (RuntimeException ignored) {
             maintenanceFailures = Math.min(maintenanceFailures + 1, 1000);
+            LOGGER.warn("官方维护任务失败: {}",
+                    ignored instanceof OfficialException o ? o.code() : ignored.getClass().getSimpleName());
         }
     }
     private long maintenanceDelayNanos() {
@@ -332,9 +408,15 @@ public final class OfficialRuntimeSession implements AutoCloseable {
     public boolean bindingReadyFast() {
         return active() && snapshotReady && whitelist!=null && "ready".equals(whitelistStatus()) && (local!=null || settings.allowCenterSync());
     }
-    private void bindingReadyOnIo() {
+    /** Capabilities report initialized runtime state without a redundant SQL
+     * transaction. Actual mutations still validate the database below and in
+     * their own transactions; a successful handshake is not a commit receipt. */
+    private void requireBindingReady() {
         if (!bindingReadyFast()) throw new OfficialException("NOT_SUPPORTED");
-        if (local==null) new OfficialJdbcTransactions(settings.scope(),writes).transact(tx -> null);
+    }
+    private void bindingReadyOnIo() {
+        requireBindingReady();
+        if (local==null) new OfficialJdbcTransactions(settings.scope(),writes,schemaCache).transact(tx -> null);
     }
     public String restrictionMarker(String playerId, String mode) {
         return active() ? settings.restrictionMarker(playerId, mode) : null;
@@ -359,6 +441,8 @@ public final class OfficialRuntimeSession implements AutoCloseable {
         return registry.stop(this, this::release, timeoutMillis);
     }
     private void release() {
+        if (readPool != null) readPool.close();
+        if (writePool != null) writePool.close();
         if (nativeAdmin != null) nativeAdmin.close();
         if (whitelist != null) whitelist.close();
         if (whitelistHost != null) whitelistHost.close();

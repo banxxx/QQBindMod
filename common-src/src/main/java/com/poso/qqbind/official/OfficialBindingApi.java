@@ -12,17 +12,23 @@ public final class OfficialBindingApi {
     private final OfficialNativeAdmin.Repository repository;
     private final OfficialTokenService tokens;
     private final Runnable readiness;
+    private final Runnable capabilityReadiness;
     private final LinkedHashMap<String,Page> pages=new LinkedHashMap<>();
     private record Page(String user,JsonArray rows,int limit,long expires,boolean roster) { }
     public OfficialBindingApi(OfficialRuntimeSettings settings,OfficialNativeAdmin.Repository repository,OfficialTokenService tokens,Runnable readiness) {
-        this.settings=settings; this.scope=settings.scope(); this.repository=repository; this.tokens=tokens; this.readiness=readiness;
+        this(settings,repository,tokens,readiness,readiness);
+    }
+    public OfficialBindingApi(OfficialRuntimeSettings settings,OfficialNativeAdmin.Repository repository,OfficialTokenService tokens,
+                              Runnable capabilityReadiness,Runnable readiness) {
+        this.settings=settings; this.scope=settings.scope(); this.repository=repository; this.tokens=tokens;
+        this.capabilityReadiness=Objects.requireNonNull(capabilityReadiness); this.readiness=Objects.requireNonNull(readiness);
     }
     public OfficialTokenApi.Reply dispatch(String method,String path,JsonObject request) {
         try {
             if (!scope.wire().entrySet().stream().allMatch(e -> e.getValue().equals(request.get(e.getKey())))) throw new OfficialException("SCOPE_MISMATCH");
             String suffix=path.substring("/api/v2/binding/".length());
             if (method.equals("GET") && suffix.equals("capabilities")) {
-                fields(request,Set.of(),Set.of()); readiness.run(); JsonObject data=base();
+                fields(request,Set.of(),Set.of()); capabilityReadiness.run(); JsonObject data=base();
                 data.addProperty("storage_type","qq_official"); data.addProperty("storage_mode",settings.mode()); data.addProperty("schema_version",1);
                 data.addProperty("game_key_rule","ascii_lower"); data.addProperty("authority",settings.mode().equals("local") ? "local" : "center");
                 for (String name : List.of("multi_account","operation_results","revision_sync","token_reservation_query")) data.addProperty(name,true);

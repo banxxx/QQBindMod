@@ -126,6 +126,7 @@ public final class OfficialMirrorAuthority implements AutoCloseable {
         finally { release(lease); }
     }
     public OfficialJdbcSnapshot snapshots(OfficialJdbcCenter.Connections connections) { return new OfficialJdbcSnapshot(this,connections); }
+    OfficialJdbcSnapshot snapshots(OfficialJdbcCenter.Connections connections,OfficialSchemaCache schema) { return new OfficialJdbcSnapshot(this,connections,schema); }
     /** Only a private, single-use result from this authority's JDBC reader enters. */
     public void merge(OfficialJdbcSnapshot.Snapshot snapshot) {
         if (snapshot == null) throw new OfficialException("UNAUTHORIZED");

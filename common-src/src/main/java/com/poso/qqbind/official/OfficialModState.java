@@ -14,11 +14,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.HashSet;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** One atomic center-mirror state file. No runtime config or Minecraft imports.
  * Reservations, mirrors, operation payloads and effect receipts share one commit.
  */
 public final class OfficialModState implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(OfficialModState.class);
     public static final int MAX_BYTES = 64 * 1024 * 1024;
     static final int MAX_RESERVATIONS = 10000;
     interface WriteHook { void at(String phase) throws IOException; }
@@ -52,18 +55,23 @@ public final class OfficialModState implements AutoCloseable {
         this.hook = hook;
         try {
             if (scope == null || Files.isSymbolicLink(directory) || Files.isSymbolicLink(path)) throw new IOException();
+            boolean exists = Files.exists(path, LinkOption.NOFOLLOW_LINKS);
+            // 主文件缺失且未授权初始化时先失败，避免留下只有 official-state.lock 的目录，
+            // 否则下次即使 createFresh=true 也会因目录已存在而拒绝。
+            if (!exists && !createFresh) throw new IOException();
             if (createFresh) Files.createDirectories(path.getParent());
             Path lockPath = path.resolveSibling("official-state.lock");
             if (Files.isSymbolicLink(lockPath)) throw new IOException();
             lockChannel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             fileLock = lockChannel.tryLock();
             if (fileLock == null) throw new IOException();
-            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) state = read();
-            else if (createFresh) { state = empty(); write(state); }
-            else throw new IOException();
+            if (exists) state = read();
+            else { state = empty(); write(state); }
         } catch (Exception e) {
             close();
             if (e instanceof OfficialException official) throw official;
+            // OfficialException 刻意不携带路径/原因；这里只在服务端日志里留下真实原因，便于排查。
+            LOGGER.warn("官方状态存储初始化失败 (path={}): {}", path, e.toString());
             throw new OfficialException("STORAGE_ERROR");
         }
     }

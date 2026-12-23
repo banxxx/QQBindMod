@@ -12,8 +12,11 @@ public final class MinecraftServer {
     private final Thread gameThread = Thread.currentThread();
     private final PlayerList players = new PlayerList();
     private final LinkedBlockingQueue<Runnable> tasks = new LinkedBlockingQueue<>();
+    private int tickCount;
 
     public boolean isSameThread() { return Thread.currentThread() == gameThread; }
+    public int getTickCount() { return tickCount; }
+    public void advanceTick() { tickCount++; }
     public PlayerList getPlayerList() {
         if (!isSameThread()) throw new AssertionError("Player lookup off game thread");
         return players;

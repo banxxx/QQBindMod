@@ -13,16 +13,32 @@ public final class OfficialJdbcCenter implements OfficialTokenService.CenterInsp
     public interface Connections { Connection open() throws SQLException; }
     private final OfficialScope scope;
     private final Connections connections;
+    private final OfficialSchemaCache schema;
     static final String FIELDS = "operation_id,environment_id,group_id,request_key,payload_hash,kind,actor_kind,actor_id,target_user_id,original_server_id,token_generation,reservation_id,policy_revision,intent,nickname_basis,state,result_code,effects,followup";
     static final String LOOKUP = "SELECT " + FIELDS + " FROM bindings_qqofficial_ops WHERE operation_id=? AND environment_id=? AND group_id=?";
     public OfficialJdbcCenter(OfficialScope scope, Connections connections) {
+        this(scope, connections, null);
+    }
+    OfficialJdbcCenter(OfficialScope scope, Connections connections, OfficialSchemaCache schema) {
         this.scope = Objects.requireNonNull(scope); this.connections = Objects.requireNonNull(connections);
+        this.schema = schema;
+    }
+    void inspect(Connection connection, boolean writeAccess) throws SQLException {
+        if (schema == null || !schema.fresh(writeAccess)) {
+            try {
+                OfficialCenterSchema.inspect(connection, writeAccess);
+            } catch (SQLException | RuntimeException error) {
+                if (schema != null) schema.invalidate();
+                throw error;
+            }
+            if (schema != null) schema.mark(writeAccess);
+        }
     }
 
     public JsonObject readOperation(String operationId) {
         OfficialScope.uuid(operationId); Connection connection = null;
         try {
-            connection = connections.open(); OfficialCenterSchema.inspect(connection);
+            connection = connections.open(); inspect(connection, false);
             try (PreparedStatement statement = connection.prepareStatement(LOOKUP)) {
                 statement.setQueryTimeout(5); statement.setMaxRows(2);
                 statement.setString(1,operationId); statement.setString(2,scope.environmentId()); statement.setString(3,scope.groupId());
@@ -35,13 +51,14 @@ public final class OfficialJdbcCenter implements OfficialTokenService.CenterInsp
             }
         } catch (OfficialException e) { throw e; }
         catch (SQLException e) {
+            if (schema != null) schema.invalidate();
             throw new OfficialException(switch (e.getErrorCode()) {
                 case 1044,1045,1142,1143 -> "UNAUTHORIZED";
                 case 1054,1146 -> "SCHEMA_MISMATCH";
                 default -> "DB_UNAVAILABLE";
             });
         } catch (IOException e) { throw new OfficialException("STORAGE_ERROR"); }
-        catch (Exception e) { throw new OfficialException("DB_UNAVAILABLE"); }
+        catch (Exception e) { if (schema != null) schema.invalidate(); throw new OfficialException("DB_UNAVAILABLE"); }
         finally {
             if (connection != null) try { connection.rollback(); } catch (Exception ignored) { }
             OfficialJdbcConnections.close(connection);

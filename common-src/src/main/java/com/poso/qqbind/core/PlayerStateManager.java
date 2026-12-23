@@ -32,26 +32,60 @@ public class PlayerStateManager {
     private static final String MODE_MARKER_PREFIX = "qqbind-official-restriction-v1:";
 
     // 26.2 把 Entity#getTags() 改名为 entityTags()，旧平台仍是 getTags()。
-    // common-src 被所有平台共用，编译期无法同时引用两个名字，故按名字反射取其中之一。
-    private static final Method PLAYER_TAGS = resolvePlayerTagsMethod();
+    // 生产环境中 Forge 1.20.1 使用 SRG 名 m_19880_，Fabric 使用 intermediary
+    // 名 method_5752，字符串反射不会被重映射，因此需要同时列出这些名字。
+    // 解析失败绝不能放进静态初始化：否则一个平台的名字对不上，会让整个
+    // PlayerStateManager 不可用（连 OneBot 登录路径也会被一起拖垮）。
+    private static volatile Method playerTagsMethod;
+    private static volatile boolean playerTagsUnavailable;
 
-    private static Method resolvePlayerTagsMethod() {
-        for (String name : new String[]{"entityTags", "getTags"}) {
+    private static Method resolvePlayerTagsMethod(Class<?> playerType) {
+        for (String name : new String[]{"entityTags", "getTags", "m_19880_", "method_5752"}) {
             try {
-                return ServerPlayer.class.getMethod(name);
+                return playerType.getMethod(name);
             } catch (NoSuchMethodException ignored) {
                 // 尝试下一个名字
+            }
+        }
+        // 最后按签名兜底：public 无参、返回 Set，且来自 Minecraft 类。
+        for (Method method : playerType.getMethods()) {
+            if (method.getParameterCount() == 0
+                    && Set.class.isAssignableFrom(method.getReturnType())
+                    && method.getDeclaringClass().getName().startsWith("net.minecraft.")) {
+                return method;
             }
         }
         throw new IllegalStateException("ServerPlayer 上找不到标签读取方法");
     }
 
+    private static Method playerTagsMethod() {
+        Method method = playerTagsMethod;
+        if (method != null || playerTagsUnavailable) return method;
+        synchronized (PlayerStateManager.class) {
+            method = playerTagsMethod;
+            if (method == null && !playerTagsUnavailable) {
+                try {
+                    method = resolvePlayerTagsMethod(ServerPlayer.class);
+                    playerTagsMethod = method;
+                } catch (RuntimeException error) {
+                    playerTagsUnavailable = true;
+                    LOGGER.warn("找不到玩家标签读取方法，本次跳过限制标记持久化: {}", error.getMessage());
+                }
+            }
+        }
+        return method;
+    }
+
     @SuppressWarnings("unchecked")
     private static Set<String> tagsOf(ServerPlayer player) {
+        Method method = playerTagsMethod();
+        if (method == null) return Set.of();
         try {
-            return (Set<String>) PLAYER_TAGS.invoke(player);
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException("读取玩家标签失败", e);
+            return (Set<String>) method.invoke(player);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            // 标签只用于重启后恢复原游戏模式；读取失败不能阻止旁观限制与绑定提示。
+            LOGGER.warn("读取玩家标签失败，本次跳过限制标记: {}", player.getScoreboardName());
+            return Set.of();
         }
     }
 
@@ -60,11 +94,17 @@ public class PlayerStateManager {
     private record PreviousMode(GameType mode, String marker) { }
     private record OfficialConnection(ServerGamePacketListenerImpl connection, OfficialLoginCodes.Login login, PreviousMode previous) { }
     private static final Map<UUID, OfficialConnection> officialRestrictions = new ConcurrentHashMap<>();
+    private record PendingOfficialLogin(ServerGamePacketListenerImpl connection, int deadlineTick) { }
+    private static final Map<UUID, PendingOfficialLogin> pendingOfficialLogins = new ConcurrentHashMap<>();
 
     /** Return true when this login must not enter the old binding/token path. */
     public static boolean handleRuntimeLogin(ServerPlayer player) {
         if (BindingBootstrap.legacyActive()) return false;
-        if (QQBindConfig.isOfficialBindingSelected() && !BindingBootstrap.officialSnapshotReady()
+        // 只有官方运行时确实在跑、只是快照暂未就绪时才延迟判定；运行期初始化失败（配置/存储/
+        // 中心连接被阻断）时直接进入官方登录分支，至少立即限制并提示“暂不可用”，
+        // 不能永远停在“正在核对”状态。
+        if (QQBindConfig.isOfficialBindingSelected() && BindingBootstrap.officialActive()
+                && !BindingBootstrap.officialSnapshotReady()
                 && !(GameIdValidator.isValid(player.getScoreboardName())
                      && BindingBootstrap.officialBoundFast(player.getScoreboardName()))) {
             deferUntilOfficialSnapshot(player);
@@ -86,27 +126,93 @@ public class PlayerStateManager {
         return true;
     }
 
+    /**
+     * 官方绑定快照尚未就绪时不能在这里直接判定：登录回调里 server.execute 可能内联执行，
+     * 此时玩家还没进入在线列表，查不到就永远不会再校验。登记后由每 tick 的
+     * {@link #processPendingOfficialLogins()} 重试，直到玩家可查或超时。
+     */
     private static void deferUntilOfficialSnapshot(ServerPlayer requested) {
         MinecraftServer server = ServerProviderHolder.get().getCurrentServer();
         if (server == null || requested.connection == null) return;
-        UUID playerId = requested.getUUID();
-        ServerGamePacketListenerImpl connection = requested.connection;
-        server.execute(() -> {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
-            if (player == null || player.connection != connection || !connection.isAcceptingMessages()) return;
-            if (BindingBootstrap.officialSnapshotReady()
-                    || GameIdValidator.isValid(player.getScoreboardName())
-                       && BindingBootstrap.officialBoundFast(player.getScoreboardName())) {
+        pendingOfficialLogins.put(requested.getUUID(),
+                new PendingOfficialLogin(requested.connection, server.getTickCount() + 200));
+        BindingBootstrap.setPendingOfficialLogins(true);
+        processPendingOfficialLogins();
+    }
+
+    static void clearPendingOfficialLogins() {
+        pendingOfficialLogins.clear();
+        BindingBootstrap.setPendingOfficialLogins(false);
+    }
+
+    /** 每 tick 由 BindingBootstrap.tickOfficial 在主线程调用。 */
+    static void processPendingOfficialLogins() {
+        MinecraftServer server = ServerProviderHolder.get().getCurrentServer();
+        if (server == null || !server.isSameThread() || pendingOfficialLogins.isEmpty()) {
+            if (pendingOfficialLogins.isEmpty()) BindingBootstrap.setPendingOfficialLogins(false);
+            return;
+        }
+        int now = server.getTickCount();
+        for (var it = pendingOfficialLogins.entrySet().iterator(); it.hasNext(); ) {
+            var entry = it.next();
+            PendingOfficialLogin pending = entry.getValue();
+            ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
+            if (player == null) {
+                if (now >= pending.deadlineTick()) it.remove();
+                continue;
+            }
+            if (player.connection != pending.connection() || !pending.connection().isAcceptingMessages()) {
+                it.remove();
+                continue;
+            }
+            it.remove();
+            try {
+                if (BindingBootstrap.officialSnapshotReady()
+                        || GameIdValidator.isValid(player.getScoreboardName())
+                           && BindingBootstrap.officialBoundFast(player.getScoreboardName())) {
+                    applyOfficialLogin(player);
+                    continue;
+                }
+                if (!BindingBootstrap.officialActive()) {
+                    // 等待期间官方运行时被阻断/关闭：走普通官方登录分支，提示暂不可用而不是继续核对。
+                    applyOfficialLogin(player);
+                    continue;
+                }
+                if (QQBindConfig.ENABLE_WHITELIST_CHECK && !PlayerPermissions.isOperator(player)) {
+                    try {
+                        restrictOfficialPlayer(player, restrictionFor(player));
+                    } catch (RuntimeException error) {
+                        // 即使限制失败也必须把“正在核对”的提示发给玩家，避免完全无提示。
+                        LOGGER.warn("官方登录延迟限制失败 {}: {}", player.getScoreboardName(), error.getMessage());
+                    }
+                }
+                player.connection.send(new ClientboundSetTitleTextPacket(Component.literal("§c官方绑定状态正在核对")));
+                player.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal("§e请稍后重试；未知的服务器状态不会视为未绑定")));
+                player.connection.send(new ClientboundSetActionBarTextPacket(Component.literal("§e正在核对绑定来源与版本")));
+            } catch (RuntimeException error) {
+                LOGGER.warn("官方登录延迟校验失败: {}", error.getMessage());
+            }
+        }
+        BindingBootstrap.setPendingOfficialLogins(!pendingOfficialLogins.isEmpty());
+    }
+
+    /**
+     * 官方快照由未就绪转为就绪时，对已在线的玩家补一次官方登录判定。
+     * 玩家不会因为快照延迟而重新触发登录事件，必须在主线程主动补校验与提示。
+     */
+    static void revalidateOfficialOnline(String reason) {
+        MinecraftServer server = ServerProviderHolder.get().getCurrentServer();
+        if (server == null || !server.isSameThread()) return;
+        int checked = 0;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            checked++;
+            try {
                 applyOfficialLogin(player);
-                return;
+            } catch (RuntimeException error) {
+                LOGGER.warn("官方登录重校验失败 {}（{}）: {}", player.getScoreboardName(), reason, error.getMessage());
             }
-            if (QQBindConfig.ENABLE_WHITELIST_CHECK && !PlayerPermissions.isOperator(player)) {
-                restrictOfficialPlayer(player, restrictionFor(player));
-            }
-            player.connection.send(new ClientboundSetTitleTextPacket(Component.literal("§c官方绑定状态正在核对")));
-            player.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal("§e请稍后重试；未知的服务器状态不会视为未绑定")));
-            player.connection.send(new ClientboundSetActionBarTextPacket(Component.literal("§e正在核对绑定来源与版本")));
-        });
+        }
+        if (checked > 0) LOGGER.info("{}，已重新校验在线玩家 {} 人", reason, checked);
     }
 
     private static void applyOfficialLogin(ServerPlayer player) {
@@ -122,7 +228,12 @@ public class PlayerStateManager {
         if (GameIdValidator.isValid(gameId) && BindingBootstrap.officialBoundFast(gameId)) {
             if (previous == null) {
                 var saved = savedOfficialMode(player);
-                if (saved == null) return; // A regular login must not change the player's mode.
+                if (saved == null) {
+                    // 已绑定玩家若仍以旁观者重进（旧限制残留或旧标记失效），按 OneBot 的
+                    // 解除限制行为回到生存，避免永久卡在旁观；正常模式登录不受影响。
+                    releaseStaleSpectator(player, "已绑定玩家登录");
+                    return; // 无遗留旁观态的普通登录保持原模式。
+                }
                 previous = new OfficialConnection(player.connection, null, saved);
                 officialRestrictions.put(player.getUUID(), previous);
             }
@@ -153,11 +264,16 @@ public class PlayerStateManager {
             if (previous == null) {
                 tagsOf(player).stream().filter(tag -> tag.startsWith(MODE_MARKER_PREFIX))
                         .toList().forEach(player::removeTag);
-                String marker = BindingBootstrap.officialRestrictionMarker(player.getUUID().toString(), current.name());
+                // 旁观者是限制本身，不能当作“之前的模式”保存：旧数据/旧标记丢失时，
+                // 玩家可能正以旁观者身份重进；恢复目标应与 OneBot 一致回到生存。
+                GameType savedMode = current == GameType.SPECTATOR ? GameType.SURVIVAL : current;
+                String marker = BindingBootstrap.officialRestrictionMarker(player.getUUID().toString(), savedMode.name());
                 if (marker != null && !player.addTag(marker)) marker = null;
-                previous = new PreviousMode(current, marker);
+                previous = new PreviousMode(savedMode, marker);
             }
             officialRestrictions.put(player.getUUID(), new OfficialConnection(player.connection, login, previous));
+            LOGGER.info("官方登录限制 {}: {} -> SPECTATOR（绑定后恢复 {}）",
+                    gameId, current, previous.mode());
         } else if (entry.login() != login) {
             officialRestrictions.replace(player.getUUID(), entry, new OfficialConnection(player.connection, login, entry.previous()));
         }
@@ -221,7 +337,7 @@ public class PlayerStateManager {
             // 与 OneBot 共用同一套模板：群提示来自 qq_official.groupHint，
             // 不把官方群 openid 暴露给玩家。
             String groupHint = QQBindConfig.OFFICIAL_GROUP_HINT;
-            String bindCommand = "/mc bind " + code;
+            String bindCommand = "/绑定 " + code;
             if (full) {
                 player.connection.send(new ClientboundSetTitlesAnimationPacket(10, 100, 20));
                 player.connection.send(new ClientboundSetTitleTextPacket(Component.literal(
@@ -240,7 +356,7 @@ public class PlayerStateManager {
     }
 
     /**
-     * 旧配置没有 {bindCommand} 时官方模式改用内置文案，避免把 OneBot 的群号或 /绑定 指令
+     * 旧配置没有 {bindCommand} 时官方模式改用内置文案，避免把 OneBot 的群号或旧指令
      * 发给官方玩家；完全中性的自定义文案没有这些内容，可以照常复用。
      */
     private static String officialTemplate(String configured, String fallback) {
@@ -259,8 +375,11 @@ public class PlayerStateManager {
             if (!tag.startsWith(MODE_MARKER_PREFIX)) continue;
             if (saved != null) return null;
             for (GameType mode : GameType.values()) {
-                if (BindingBootstrap.verifiesOfficialRestrictionMarker(player.getUUID().toString(), mode.name(), tag))
-                    saved = new PreviousMode(mode, tag);
+                if (BindingBootstrap.verifiesOfficialRestrictionMarker(player.getUUID().toString(), mode.name(), tag)) {
+                    // 旧版本可能把 SPECTATOR 写进标记；旁观是限制态而非可恢复的原模式。
+                    GameType restore = mode == GameType.SPECTATOR ? GameType.SURVIVAL : mode;
+                    saved = new PreviousMode(restore, tag);
+                }
             }
         }
         return saved;
@@ -272,17 +391,33 @@ public class PlayerStateManager {
         });
     }
 
+    /** 无有效恢复记录时，不让遗留旁观态继续；与 OneBot 解除限制的结果保持一致。 */
+    private static boolean releaseStaleSpectator(ServerPlayer player, String reason) {
+        if (player.gameMode.getGameModeForPlayer() != GameType.SPECTATOR) return false;
+        tagsOf(player).stream().filter(tag -> tag.startsWith(MODE_MARKER_PREFIX))
+                .toList().forEach(player::removeTag);
+        player.setGameMode(GameType.SURVIVAL);
+        if (player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL) {
+            throw new IllegalStateException("Official restriction not released");
+        }
+        LOGGER.info("官方{} {}: 清理遗留旁观态 -> SURVIVAL", reason, player.getScoreboardName());
+        return true;
+    }
+
     /** @return true 仅当本次调用确实解除了该连接的官方限制 */
     private static boolean restoreOfficialMode(ServerPlayer player, OfficialConnection entry) {
         UUID id = player.getUUID();
         if (officialRestrictions.get(id) != entry || entry.connection() != player.connection
                 || !player.connection.isAcceptingMessages()) return false;
         var previous = entry.previous();
-        if (player.gameMode.getGameModeForPlayer() == GameType.SPECTATOR && previous.mode() != GameType.SPECTATOR) {
-            player.setGameMode(previous.mode());
-            if (player.gameMode.getGameModeForPlayer() != previous.mode()) {
+        GameType restore = previous.mode() == GameType.SPECTATOR ? GameType.SURVIVAL : previous.mode();
+        GameType current = player.gameMode.getGameModeForPlayer();
+        if (current == GameType.SPECTATOR) {
+            player.setGameMode(restore);
+            if (player.gameMode.getGameModeForPlayer() != restore) {
                 throw new IllegalStateException("Official restriction not released");
             }
+            LOGGER.info("官方绑定解除限制 {}: {} -> {}", player.getScoreboardName(), current, restore);
         }
         if (previous.marker() != null) player.removeTag(previous.marker());
         forgetOfficialRestriction(id, entry);
@@ -332,7 +467,20 @@ public class PlayerStateManager {
             doSendOfficialPrompt(player, true);
         } else if (entry != null) {
             // 绑定状态转为 active 且此前确实受限：解除限制并提示成功。
-            if (restoreOfficialMode(player, entry)) sendOfficialBindSuccess(player);
+            if (!restoreOfficialMode(player, entry)) {
+                throw new IllegalStateException("Official restriction not released");
+            }
+            sendOfficialBindSuccess(player);
+        } else if (active) {
+            // 限制记录在重连/维护间隙丢失时，仍尝试按签名标记恢复，避免永久停在旁观。
+            PreviousMode saved = savedOfficialMode(player);
+            if (saved != null) {
+                OfficialConnection recovered = new OfficialConnection(player.connection, null, saved);
+                officialRestrictions.put(player.getUUID(), recovered);
+                if (restoreOfficialMode(player, recovered)) sendOfficialBindSuccess(player);
+            } else if (releaseStaleSpectator(player, "绑定生效")) {
+                sendOfficialBindSuccess(player);
+            }
         }
     }
 
@@ -343,7 +491,7 @@ public class PlayerStateManager {
      *
      * @return {在线人数, 本次释放人数}
      */
-    static int[] revalidateOfficialWhitelist(boolean enabled) {
+    public static int[] revalidateOfficialWhitelist(boolean enabled) {
         MinecraftServer server = ServerProviderHolder.get().getCurrentServer();
         if (server == null || !server.isSameThread()) throw new IllegalStateException("Game thread required");
         int online = 0, released = 0;
@@ -402,6 +550,8 @@ public class PlayerStateManager {
      */
     public static void removePlayer(ServerPlayer player) {
         UUID uuid = player.getUUID();
+        pendingOfficialLogins.remove(uuid);
+        BindingBootstrap.setPendingOfficialLogins(!pendingOfficialLogins.isEmpty());
         if (!QQBindConfig.isLegacyBindingEnabled()) {
             officialRestrictions.computeIfPresent(uuid, (id, connection) -> {
                 if (connection.connection() != player.connection) return connection;

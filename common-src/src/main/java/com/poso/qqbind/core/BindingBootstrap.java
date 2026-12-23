@@ -17,6 +17,11 @@ public final class BindingBootstrap {
     private static volatile BindingManager legacy;
     private static boolean started;
     private static volatile String status="not_started";
+    /** 上一次 tick 看到的官方快照状态，用于在快照由未就绪转为就绪时补发登录校验。 */
+    private static boolean officialSnapshotSeen;
+    /** 是否有官方登录正在等待快照就绪；避免 OneBot 模式每 tick 触发 PlayerStateManager 类初始化。 */
+    private static volatile boolean pendingOfficialLogins;
+    private static long lastOfficialTickErrorLog;
     private static final OfficialMirrorService.GameEffects ONLINE_EFFECTS = new OfficialMirrorService.GameEffects() {
         public void whitelist(String gameId, boolean active) {
             // Vanilla add/remove synchronously saves. Only online tickets are scheduled here.
@@ -31,13 +36,30 @@ public final class BindingBootstrap {
         try { settings=QQBindConfig.bindingRuntime().pin(); }
         catch (OfficialException e) { started=true; status="binding_blocked_" + e.code(); return null; }
         started=true;
+        officialSnapshotSeen=false;
         if (!settings.official()) {
-            legacy=new BindingManager(legacyStorage.get()); status="onebot"; return legacy;
+            // OneBot 存储/连接池异常不能让整个加载流程中断：否则 WebServer 不会启动，
+            // 登录事件也会落进没有官方运行时的空路径，表现成“所有功能失效且无提示”。
+            try {
+                legacy=new BindingManager(legacyStorage.get()); status="onebot"; return legacy;
+            } catch (Throwable error) {
+                legacy=null;
+                status="binding_blocked_STORAGE_ERROR";
+                LOGGER.error("OneBot 绑定运行时初始化失败（HTTP API 仍会启动，但登录校验与绑定功能不可用）: {}",
+                        error.getClass().getSimpleName());
+                return null;
+            }
         }
         try {
             official=new OfficialRuntimeSession(QQBindConfig.bindingRuntime(),settings,Path.of(""),() -> {
                 try { return new com.mysql.cj.jdbc.Driver(); }
-                catch (java.sql.SQLException e) { throw new OfficialException("DB_UNAVAILABLE"); }
+                catch (java.sql.SQLException e) {
+                    LOGGER.warn("MySQL 驱动初始化失败: {}", e.toString());
+                    throw new OfficialException("DB_UNAVAILABLE");
+                } catch (LinkageError e) {
+                    LOGGER.warn("MySQL 驱动不可用（类加载失败）: {}", e.toString());
+                    throw new OfficialException("DB_UNAVAILABLE");
+                }
             },() -> {
                 var server=ServerProviderHolder.get().getCurrentServer(); return server != null && server.isSameThread();
             }, PlayerStateManager::queueOfficialCodeNotice);
@@ -60,8 +82,13 @@ public final class BindingBootstrap {
                 }
             });
             status=settings.createFresh() ? "official_initialized_restart_required" : "official_core_only";
-        } catch (OfficialException e) { status="official_blocked_" + e.code(); }
-        catch (Exception e) { status="official_blocked_STORAGE_ERROR"; }
+        } catch (OfficialException e) {
+            status="official_blocked_" + e.code();
+            LOGGER.warn("官方绑定运行时初始化失败: {}", e.code(), e);
+        } catch (Exception e) {
+            status="official_blocked_STORAGE_ERROR";
+            LOGGER.warn("官方绑定运行时初始化失败", e);
+        }
         return null; // Never create/read old storage as an official fallback.
     }
     public static boolean officialBoundFast(String gameId) {
@@ -81,9 +108,28 @@ public final class BindingBootstrap {
         OfficialRuntimeSession value = official;
         return value == null ? null : value.loginCodes();
     }
+    static void setPendingOfficialLogins(boolean pending) { pendingOfficialLogins = pending; }
+    static boolean hasPendingOfficialLogins() { return pendingOfficialLogins; }
     public static void tickOfficial() {
-        OfficialRuntimeSession value = official;
-        if (value != null && value.active()) value.tick(ONLINE_EFFECTS);
+        try {
+            // 仅在确有官方登录等待时访问 PlayerStateManager；OneBot 模式不应依赖官方标签逻辑。
+            if (pendingOfficialLogins) PlayerStateManager.processPendingOfficialLogins();
+            OfficialRuntimeSession value = official;
+            if (value != null && value.active()) value.tick(ONLINE_EFFECTS);
+            boolean ready = value != null && value.snapshotReady();
+            boolean wasReady = officialSnapshotSeen;
+            officialSnapshotSeen = ready;
+            // 快照从“未就绪”变为“已就绪”（例如中心库恢复或首次同步完成）时，
+            // 已经在线的玩家不会再次触发登录事件，需要主动补一次官方登录校验/提示。
+            if (ready && !wasReady) PlayerStateManager.revalidateOfficialOnline("官方快照就绪");
+        } catch (RuntimeException | LinkageError error) {
+            // 单次 tick 失败不能把整个服务端 tick 事件链打断（否则会触发崩溃/无限重启）。
+            long now = System.currentTimeMillis();
+            if (now - lastOfficialTickErrorLog >= 60_000L) {
+                lastOfficialTickErrorLog = now;
+                LOGGER.error("官方绑定 tick 执行失败（每分钟最多记录一次）: {}", error.getClass().getSimpleName());
+            }
+        }
     }
     public static boolean officialSnapshotReady() {
         OfficialRuntimeSession value = official;
@@ -147,12 +193,15 @@ public final class BindingBootstrap {
         catch (OfficialException ignored) { return false; }
     }
     public static synchronized boolean stop() {
-        PlayerStateManager.clearOfficialLogins();
+        if (official != null || pendingOfficialLogins) {
+            PlayerStateManager.clearPendingOfficialLogins();
+            PlayerStateManager.clearOfficialLogins();
+        }
         if (official != null) {
             if (!official.stop(5000)) { status="official_stopping"; return false; }
             official=null;
         }
         if (legacy != null) { legacy.close(); legacy=null; }
-        started=false; status="stopped"; return true;
+        started=false; officialSnapshotSeen=false; pendingOfficialLogins=false; status="stopped"; return true;
     }
 }

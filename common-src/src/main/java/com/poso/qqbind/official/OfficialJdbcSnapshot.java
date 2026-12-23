@@ -35,8 +35,13 @@ public final class OfficialJdbcSnapshot {
     }
     private final OfficialMirrorAuthority authority;
     private final OfficialJdbcCenter.Connections connections;
+    private final OfficialSchemaCache schema;
     OfficialJdbcSnapshot(OfficialMirrorAuthority authority,OfficialJdbcCenter.Connections connections) {
+        this(authority,connections,null);
+    }
+    OfficialJdbcSnapshot(OfficialMirrorAuthority authority,OfficialJdbcCenter.Connections connections,OfficialSchemaCache schema) {
         this.authority=Objects.requireNonNull(authority); this.connections=Objects.requireNonNull(connections);
+        this.schema=schema;
     }
     private static String text(JsonObject value,String name) { return OfficialModState.string(value,name); }
     private JsonObject row(JsonObject raw,OfficialScope scope) {
@@ -56,9 +61,16 @@ public final class OfficialJdbcSnapshot {
         try {
             String revision=lease.configurationRevision(); long started=authority.now(); OfficialScope scope=authority.scope();
             check(lease,revision,started); connection=connections.open(); check(lease,revision,started);
-            if (connection == null || !connection.isReadOnly() || connection.getAutoCommit()
+            // 连接本身由 Access.READ_ONLY 创建，读路径只发固定 SELECT。
+            // TiDB 不支持 SET TRANSACTION READ ONLY，isReadOnly() 会一直是 false，
+            // 因此这里不再把该标记当作硬性条件，否则快照永远无法加载。
+            if (connection == null || connection.getAutoCommit()
                     || connection.getTransactionIsolation() != Connection.TRANSACTION_REPEATABLE_READ) throw new OfficialException("NOT_SUPPORTED");
-            OfficialCenterSchema.inspect(connection); check(lease,revision,started);
+            if (schema == null || !schema.fresh(false)) {
+                OfficialCenterSchema.inspect(connection);
+                if (schema != null) schema.mark(false);
+            }
+            check(lease,revision,started);
             JsonArray rows=new JsonArray(); Map<String,Map<String,JsonObject>> references=new TreeMap<>(); int bytes=2;
             try (PreparedStatement statement=connection.prepareStatement(SELECT)) {
                 statement.setQueryTimeout(5); statement.setMaxRows(MAX_ROWS+1); statement.setString(1,scope.environmentId()); statement.setString(2,scope.groupId());
@@ -93,10 +105,10 @@ public final class OfficialJdbcSnapshot {
                 }
             }
             check(lease,revision,started); return new Snapshot(authority,revision,rows,authority.now());
-        } catch (OfficialException e) { throw e; }
-        catch (SQLException e) { throw OfficialJdbcTransactions.sqlError(e); }
-        catch (IOException e) { throw new OfficialException("STORAGE_ERROR"); }
-        catch (Exception e) { throw new OfficialException("STORAGE_ERROR"); }
+        } catch (OfficialException e) { if (schema != null) schema.invalidate(); throw e; }
+        catch (SQLException e) { if (schema != null) schema.invalidate(); throw OfficialJdbcTransactions.sqlError(e); }
+        catch (IOException e) { if (schema != null) schema.invalidate(); throw new OfficialException("STORAGE_ERROR"); }
+        catch (Exception e) { if (schema != null) schema.invalidate(); throw new OfficialException("STORAGE_ERROR"); }
         finally {
             if (connection != null) try { connection.rollback(); } catch (Exception ignored) { }
             OfficialJdbcConnections.close(connection); OfficialMirrorAuthority.release(lease);

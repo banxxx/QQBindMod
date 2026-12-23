@@ -44,7 +44,7 @@
 }
 ```
 
-`bindingPlatform` 选择当前生效的平台段。另一个段完全不参与校验，所以可以先保留占位值；切换平台时必须完整停启服务器，不能热切换。
+`bindingPlatform` 选择当前生效的平台段。另一个段完全不参与校验，所以可以先保留占位值；切换平台时必须完整停启服务器，不能热切换。切换前请把目标段里的占位值替换为真实值（环境 UUID、群 openid、本服 UUID、官方必填的 `apiToken` 等），否则整份配置会被拒绝，当前运行目标保持不变。
 
 完整模板：
 
@@ -97,7 +97,7 @@
 | `groupHint` | string | 建议填写 | 玩家能看到的群号，只填数字。留空时消息回退为“当前官方群”。只用于展示。 |
 | `serverId` | string | 是 | 本服 UUID，必须是规范 UUID，并与插件配置一致。 |
 | `storageMode` | string | 是 | `local`、`hybrid` 或 `remote`。 |
-| `dataDirectory` | string | 否 | 高级项，默认模板不展示。官方状态目录基础路径，默认 `qqbind/official`，必须是工作目录内的相对路径。 |
+| `dataDirectory` | string | 否 | 高级项，默认模板不展示。官方状态目录基础路径，默认 `config/qqbind/official`，必须是工作目录内的相对路径。 |
 | `configurationRevision` | string | 是 | 官方配置修订号，通常保持 `"1"`。参与官方作用域和凭证轮换校验。 |
 | `createFreshState` | boolean | 否 | 是否重建本地官方状态。默认 `false`。 |
 | `allowCenterSync` | boolean | 否 | 是否允许向中心库发布已提交变更。默认 `false`；`local` 模式下不能设为 `true`。 |
@@ -115,8 +115,8 @@
 | 占位符 | OneBot 模式 | QQ 官方模式 |
 | --- | --- | --- |
 | `{groupHint}` | `onebot.groupHint`，留空时取 `qqGroup` | `qq_official.groupHint`，留空时显示“当前官方群” |
-| `{bindCommand}` | `/绑定 <令牌>` | `/mc bind <绑定码>` |
-| `{token}` | 6 位绑定令牌 | 6 位绑定码 |
+| `{bindCommand}` | `/绑定 <令牌>` | `/绑定 <绑定码>` |
+| `{token}` | 6 位数字绑定令牌 | 6 位绑定码（2 位服务器标签 + 4 位随机） |
 | `{qqGroup}` | 仅兼容旧模板 | 不建议使用 |
 
 修改 `subtitleTemplate` 里的其它文字不会影响替换：保留 `{groupHint}`，群号就会出现在该位置；删掉占位符，群号才不再显示。`{bindCommand}` 同理。
@@ -125,8 +125,8 @@
 
 `storageMode: local` 时，两个平台都只使用本地存储：
 
-- OneBot 使用 `qqbind/bindings.json`。
-- QQ 官方使用 `qqbind/official/<environmentId>/<serverId>/<sha256(bindingGroupId)>/`；`local` 模式会在末尾再追加 `local/`。
+- OneBot 使用 `config/qqbind/bindings.json`。
+- QQ 官方使用 `config/qqbind/official/<environmentId>/<serverId>/<sha256(bindingGroupId)>/`；`local` 模式会在末尾再追加 `local/`。
 
 数据库字段可以原样保留在配置里，但不会被读取、校验语义或用于连接。改成 `hybrid` / `remote` 后才会读取并校验 `jdbcUrl` / `dbUser` / `dbPassword`。
 
@@ -155,5 +155,5 @@
 ## 配置文件丢失时
 
 - 没有官方痕迹时：启动会自动生成一份 OneBot 默认 `qqbind-config.jsonc`，两个平台段和常用文案已启用，`storageMode` 为 `local`。`apiToken` 仍是默认占位值，填好真实值后 HTTP API 才会启动。
-- 存在官方痕迹时（`official-selection.marker`、`qqbind/official` 状态目录，或当前运行目标已是官方）：不会生成可运行的 OneBot 默认配置，而是写回一份 `bindingPlatform=qq_official` 的官方占位模板，HTTP API 保持关闭。请填写真实值后完整停启。
+- 存在官方痕迹时（`config/qqbind/official` 或旧版 `qqbind/official` 状态目录，或当前运行目标已是官方）：不会生成可运行的 OneBot 默认配置，而是写回一份 `bindingPlatform=qq_official` 的官方占位模板，HTTP API 保持关闭。请填写真实值后完整停启。
 - 占位模板不会把旧内存中的 `apiToken`、`consoleToken` 或数据库密码写回文件。

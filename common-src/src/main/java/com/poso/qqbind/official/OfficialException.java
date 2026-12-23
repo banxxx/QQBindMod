@@ -3,8 +3,13 @@ package com.poso.qqbind.official;
 /** Safe protocol errors: never attach a request, identity, token, path, or cause. */
 public final class OfficialException extends RuntimeException {
     private final String code;
+    private final boolean transientFailure;
 
     public OfficialException(String code) {
+        this(code, false);
+    }
+
+    OfficialException(String code, boolean transientFailure) {
         super(switch (code) {
             case "INVALID_INPUT" -> "Invalid official protocol input";
             case "SCOPE_MISMATCH" -> "Official scope does not match";
@@ -20,7 +25,9 @@ public final class OfficialException extends RuntimeException {
             default -> "Official storage is unavailable";
         });
         this.code = code;
+        this.transientFailure = transientFailure;
     }
 
     public String code() { return code; }
+    boolean transientFailure() { return transientFailure; }
 }

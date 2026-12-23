@@ -121,7 +121,7 @@ public final class OfficialRuntimeTests {
             var settings=OfficialRuntimeSettings.parse(config()); Properties copy=settings.databaseProperties(); copy.setProperty("password","changed");
             check(!settings.databaseProperties().getProperty("password").equals("changed")); check(!settings.toString().contains(TOKEN));
             check(settings.authenticates("Bearer " + TOKEN) && !settings.authenticates("Bearer wrong"));
-            check(settings.stateDirectory().startsWith(Path.of("qqbind","official",S.environmentId(),S.serverId())));
+            check(settings.stateDirectory().startsWith(Path.of("config","qqbind","official",S.environmentId(),S.serverId())));
             check(settings.stateDirectory().getFileName().toString().matches("[0-9a-f]{64}"));
             JsonObject other=config(); other.addProperty("bindingGroupId","SYNTHETIC_OTHER_GROUP"); check(!settings.stateDirectory().equals(OfficialRuntimeSettings.parse(other).stateDirectory()));
         });
@@ -183,6 +183,20 @@ public final class OfficialRuntimeTests {
                 check(Files.readString(old).equals("SYNTHETIC_OLD_BINDING_MARKER"));
             }
         });
+        test("legacy_qqbind_official_state_is_migrated_into_config_directory",() -> {
+            var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,config());
+            Path root=Files.createTempDirectory("official-runtime-migrate-synthetic-");
+            Path suffix=Path.of(settings.dataDirectory()).relativize(settings.stateDirectory());
+            Path legacyDir=root.resolve(OfficialRuntimeSettings.LEGACY_DATA_DIRECTORY).resolve(suffix);
+            try (var state=new OfficialModState(legacyDir,S,true)) { }
+            check(Files.exists(legacyDir.resolve("official-state.json")));
+            try (var session=new OfficialRuntimeSession(registry,settings,root,OfficialRuntimeTests::forbiddenDriver,() -> false)) {
+                check(session.active());
+                check(Files.exists(root.resolve(settings.stateDirectory()).resolve("official-state.json")));
+                check(!Files.exists(root.resolve(OfficialRuntimeSettings.LEGACY_DATA_DIRECTORY)));
+                check(!Files.exists(root.resolve("qqbind")));
+            }
+        });
         test("fresh_flag_does_not_recreate_a_lost_primary_in_existing_scope",() -> {
             JsonObject fresh=config(); fresh.getAsJsonObject("official").addProperty("createFreshState",true);
             var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,fresh); Path root=Files.createTempDirectory("official-runtime-fresh-synthetic-");
@@ -193,14 +207,17 @@ public final class OfficialRuntimeTests {
             Path primary=root.resolve(settings.stateDirectory()).resolve("official-state.json"); Files.delete(primary);
             expect("STORAGE_ERROR",() -> new OfficialRuntimeSession(registry,settings,root,OfficialRuntimeTests::forbiddenDriver,() -> false)); check(!Files.exists(primary));
         });
-        test("missing_state_without_explicit_fresh_or_unsupported_mode_has_no_fallback",() -> {
-            JsonObject json=config(); json.getAsJsonObject("official").addProperty("createFreshState",false);
-            var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,json); Path root=Files.createTempDirectory("official-runtime-missing-synthetic-");
-            expect("STORAGE_ERROR",() -> new OfficialRuntimeSession(registry,settings,root,OfficialRuntimeTests::forbiddenDriver,() -> false)); check(!Files.exists(root.resolve(settings.stateDirectory())));
-            var remote=new OfficialRuntimeRegistry(); json=config(); json.addProperty("storageMode","remote"); var unsupported=selected(remote,json); Path other=Files.createTempDirectory("official-runtime-remote-synthetic-");
-            // remote 已接通中心库+本地持久镜像；没有显式 fresh 时缺主文件只能报 STORAGE_ERROR，
-            // 不能悄悄新建状态，更不能回退到旧 OneBot 存储。
-            expect("STORAGE_ERROR",() -> new OfficialRuntimeSession(remote,unsupported,other,OfficialRuntimeTests::forbiddenDriver,() -> false)); check(!Files.exists(other.resolve(unsupported.stateDirectory())));
+        test("new_center_scope_initializes_local_state_without_database_or_legacy_fallback",() -> {
+            for (String mode : List.of("hybrid","remote")) {
+                JsonObject json=config(); json.addProperty("storageMode",mode);
+                var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,json);
+                Path root=Files.createTempDirectory("official-runtime-new-synthetic-");
+                try (var session=new OfficialRuntimeSession(registry,settings,root,OfficialRuntimeTests::forbiddenDriver,() -> false)) {
+                    check(session.active() && !session.snapshotReady());
+                    check(Files.exists(root.resolve(settings.stateDirectory()).resolve("official-state.json")));
+                    check(!Files.exists(root.resolve("qqbind/bindings.json")));
+                }
+            }
         });
         test("real_configuration_lease_authorizes_sync_and_fast_check_without_driver",() -> {
             var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,config());
@@ -238,7 +255,8 @@ public final class OfficialRuntimeTests {
         test("snapshot_uses_actual_configuration_lease_and_explicit_fake_driver",() -> {
             var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,config()); var db=new OfficialSourceTests.SnapshotDb(); AtomicInteger driver=new AtomicInteger();
             try (var session=new OfficialRuntimeSession(registry,settings,root(),() -> { driver.incrementAndGet(); return db.driver(); },() -> false)) {
-                check(driver.get() == 0); session.refreshSnapshotOnIo(); check(driver.get() == 1 && session.isBoundFast("Player_B") && !session.isBoundFast("Player_A"));
+                check(driver.get() == 0); session.refreshSnapshotOnIo(); check(driver.get() == 2 && session.isBoundFast("Player_B") && !session.isBoundFast("Player_A"));
+                session.refreshSnapshotOnIo(); check(driver.get() == 3); // Schema initialization is cached per runtime.
             }
         });
         test("main_thread_io_is_rejected_while_fast_mirror_reads_remain_available",() -> {
@@ -247,6 +265,53 @@ public final class OfficialRuntimeTests {
                 session.dispatch("POST",OfficialMirrorAuthority.SYNC_PATH,request(),"Bearer " + TOKEN); main.set(true);
                 expect("NOT_SUPPORTED",session::refreshSnapshotOnIo); expect("NOT_SUPPORTED",() -> session.dispatch("GET","/api/v2/binding/capabilities",S.wire(),"Bearer " + TOKEN));
                 check(session.isBoundFast("Player_A"));
+            }
+        });
+        test("ready_capabilities_do_not_open_sql_but_mutations_still_check_the_center",() -> {
+            for (String mode : List.of("hybrid","remote","local")) {
+                JsonObject json=config(); json.addProperty("storageMode",mode);
+                if (mode.equals("local")) json.getAsJsonObject("official").addProperty("allowCenterSync",false);
+                var registry=new OfficialRuntimeRegistry(); var settings=selected(registry,json);
+                Path root=Files.createTempDirectory("official-capabilities-synthetic-");
+                Path whitelistPath=root.resolve("whitelist.json"); Files.writeString(whitelistPath,"[]");
+                var db=new OfficialSourceTests.SnapshotDb(); db.bindings=new JsonObject(); db.operations=new JsonObject();
+                AtomicInteger connections=new AtomicInteger(); AtomicBoolean offline=new AtomicBoolean(),hostActive=new AtomicBoolean(true);
+                AtomicReference<Thread> game=new AtomicReference<>(Thread.currentThread());
+                try (var session=new OfficialRuntimeSession(registry,settings,root,() -> {
+                    connections.incrementAndGet(); if (offline.get()) throw new OfficialException("DB_UNAVAILABLE"); return db.driver();
+                },() -> Thread.currentThread()==game.get())) {
+                    session.installWhitelistOnGame(new OfficialWhitelistHost() {
+                        public Path filePath() { return whitelistPath; }
+                        public boolean activeFast() { return hostActive.get(); }
+                        public void attachOnGame(OfficialWhitelistFile file) { }
+                        public void tickOnGame() { }
+                        public List<OfficialWhitelistFile.Profile> snapshotOnGame() { return List.of(); }
+                        public OfficialWhitelistFile.Profile resolveOnIo(String name) { throw new AssertionError("Empty synthetic snapshot"); }
+                        public void applyOnGame(OfficialWhitelistFile.Profile profile,boolean active) { throw new AssertionError("No mutation expected"); }
+                        public void validateProfileOnGame(OfficialWhitelistFile.Profile profile) { }
+                        public void close() { }
+                    });
+                    var effects=new OfficialMirrorService.GameEffects() {
+                        public void whitelist(String name,boolean active) { throw new AssertionError("No mutation expected"); }
+                        public void online(String name,boolean active) { throw new AssertionError("Empty synthetic snapshot"); }
+                    };
+                    for (int i=0;i<300 && !session.bindingReadyFast();i++) { session.tick(effects); Thread.sleep(10); }
+                    check(session.bindingReadyFast());
+                    session.loginCodes().submitMaintenance(() -> {}).get(2,TimeUnit.SECONDS);
+                    game.set(null); offline.set(true); int before=connections.get();
+                    var reply=session.dispatch("GET","/api/v2/binding/capabilities",S.wire(),"Bearer " + TOKEN);
+                    check(reply.status()==200 && reply.body().get("success").getAsBoolean());
+                    check(reply.body().getAsJsonObject("data").get("storage_mode").getAsString().equals(mode));
+                    check(connections.get()==before); // No connect, metadata scan or empty transaction in the handshake.
+                    if (!mode.equals("local")) {
+                        var denied=session.dispatch("POST","/api/v2/binding/bind",S.wire(),"Bearer " + TOKEN);
+                        check(denied.body().get("code").getAsString().equals("DB_UNAVAILABLE"));
+                        check(connections.get()==before+1 && db.commits==0);
+                    } else check(before==0);
+                    hostActive.set(false); before=connections.get();
+                    check(session.dispatch("GET","/api/v2/binding/capabilities",S.wire(),"Bearer " + TOKEN).body().get("code").getAsString().equals("NOT_SUPPORTED"));
+                    check(connections.get()==before);
+                }
             }
         });
         test("reload_does_not_wait_on_a_reader_and_stop_timeout_prevents_replacement",() -> {

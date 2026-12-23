@@ -87,17 +87,28 @@ public class QQBindMod {
             }
 
             // ---- 根据配置选择存储 ----
-            bindingManager = BindingBootstrap.start(() -> {
-                DataStorage storage;
-                if ("local".equalsIgnoreCase(QQBindConfig.STORAGE_MODE)) {
-                    storage = new JsonStorage();
-                    LOGGER.info("Using local JsonStorage.");
-                } else {
-                    storage = new RemoteStorage();
-                    LOGGER.info("Using RemoteStorage with TiDB.");
-                }
-                return storage;
-            });
+            try {
+                bindingManager = BindingBootstrap.start(() -> {
+                    DataStorage storage;
+                    if ("local".equalsIgnoreCase(QQBindConfig.STORAGE_MODE)) {
+                        storage = new JsonStorage();
+                        LOGGER.info("Using local JsonStorage.");
+                    } else {
+                        storage = new RemoteStorage();
+                        LOGGER.info("Using RemoteStorage with TiDB.");
+                    }
+                    return storage;
+                });
+            } catch (Throwable error) {
+                bindingManager = null;
+                LOGGER.error("绑定运行时启动异常，登录校验不可用: {}", error.toString());
+            }
+            // 启动期只打印平台/状态摘要（不含令牌、密码与身份），便于区分配置选中了哪个平台。
+            LOGGER.info("绑定配置状态: platform={}, whitelistCheck={}, configLoadFailed={}",
+                    QQBindConfig.isOfficialBindingSelected() ? "qq_official"
+                            : QQBindConfig.isLegacyBindingEnabled() ? "onebot" : "unavailable",
+                    QQBindConfig.ENABLE_WHITELIST_CHECK, QQBindConfig.getLoadError() != null);
+            LOGGER.info("绑定运行时状态: {}", BindingBootstrap.statusSummary());
 
             webServer = new WebServer(bindingManager);
             webServer.start();

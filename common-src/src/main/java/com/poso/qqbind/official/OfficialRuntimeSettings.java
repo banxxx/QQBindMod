@@ -15,6 +15,10 @@ import java.util.*;
  * No file, environment, old JDBC URL or legacy identity lookup is performed.
  */
 public final class OfficialRuntimeSettings {
+    /** 模组运行数据统一放在 config/qqbind 下，与配置文件和 OneBot 本地数据同目录。 */
+    public static final String DEFAULT_DATA_DIRECTORY = "config/qqbind/official";
+    /** 旧版默认目录，仅用于启动时迁移历史状态。 */
+    public static final String LEGACY_DATA_DIRECTORY = "qqbind/official";
     private final boolean official;
     private final OfficialScope scope;
     private final String mode,revision,token,dataDirectory;
@@ -77,7 +81,7 @@ public final class OfficialRuntimeSettings {
             String platform=json.has("bindingPlatform") ? text(json,"bindingPlatform") : "onebot";
             if (!json.has("bindingPlatform") && (json.has("official") || json.has("environmentId") || json.has("bindingGroupId"))) throw new OfficialException("INVALID_INPUT");
             if (platform.equals("onebot")) return new OfficialRuntimeSettings(false,null,"legacy","1","",false,false,true,
-                    new Properties(),"qqbind/official",60,30,0);
+                    new Properties(),DEFAULT_DATA_DIRECTORY,60,30,0);
             if (!platform.equals("qq_official")) throw new OfficialException("INVALID_INPUT");
             OfficialScope scope=new OfficialScope(text(json,"environmentId"),text(json,"bindingGroupId"),text(json,"serverId"));
             String mode=text(json,"storageMode"),token=text(json,"apiToken");
@@ -124,7 +128,7 @@ public final class OfficialRuntimeSettings {
             int cacheTtl=integer(json,"cacheTtlSeconds",60,0);
             int retryInterval=integer(json,"dbRetryIntervalSeconds",30,1);
             int maxRetries=integer(json,"dbMaxRetries",0,0);
-            String dataDirectory=directory(json.has("dataDirectory") ? text(json,"dataDirectory") : "qqbind/official");
+            String dataDirectory=directory(json.has("dataDirectory") ? text(json,"dataDirectory") : DEFAULT_DATA_DIRECTORY);
             OfficialRuntimeSettings result=new OfficialRuntimeSettings(true,scope,mode,revision,token,fresh,
                 publish,bool(json,"enableWhitelistCheck",true),database,dataDirectory,cacheTtl,retryInterval,maxRetries);
             result.consoleToken=json.has("consoleToken") ? text(json,"consoleToken") : "";

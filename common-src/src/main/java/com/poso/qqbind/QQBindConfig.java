@@ -12,8 +12,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -141,7 +139,7 @@ public class QQBindConfig {
     public static String BIND_SUCCESS_TITLE = "§a绑定成功！";
     public static String BIND_SUCCESS_SUBTITLE = "§e祝您游戏愉快";
     public static String BIND_SUCCESS_ACTION_BAR = "§a已解除限制，您可以正常游戏了";
-    /** 旧配置没有 {bindCommand} 时，官方模式改用这几条内置文案，避免把 /绑定 指令发给官方玩家。 */
+    /** 旧配置没有 {bindCommand} 时，官方模式改用这几条内置文案，避免把 OneBot 的群号或旧指令发给官方玩家。 */
     public static final String OFFICIAL_DEFAULT_TITLE_TEMPLATE = "§c您尚未绑定游戏ID！";
     public static final String OFFICIAL_DEFAULT_SUBTITLE_TEMPLATE = "§e请在当前官方群发送 §b{bindCommand} §e完成绑定。";
     public static final String OFFICIAL_DEFAULT_ACTION_BAR_TEMPLATE = "§c您尚未绑定游戏ID！请在当前官方群发送 §b{bindCommand}";
@@ -159,6 +157,9 @@ public class QQBindConfig {
 
     /** 上一次 load() 的失败诊断文本；null 表示配置文件解析成功 */
     private static String loadError = null;
+    /** 失败发生在哪个校验阶段、哪个字段；只记录字段名，不记录字段值。 */
+    private static String loadFailureStage = null;
+    private static String loadFailureHint = null;
 
     /**
      * 加载或创建配置文件
@@ -169,10 +170,17 @@ public class QQBindConfig {
             LOGGER.warn("同时存在 {} 和 {}，当前使用 .jsonc；请删除不再使用的那一份。", CONFIG_FILE_JSONC, CONFIG_FILE_JSON);
         }
         loadError = null;
+        loadFailureStage = null;
+        loadFailureHint = null;
+        Path legacyMarker = configPath.resolveSibling("official-selection.marker");
+        boolean legacyMarkerExists = Files.exists(legacyMarker, LinkOption.NOFOLLOW_LINKS);
         if (!Files.exists(configPath)) {
+            // 官方状态目录本身就是持久痕迹；旧版选择标记仅作为升级兼容的临时判据。
             boolean officialTrace = isOfficialBindingSelected()
-                    || Files.exists(configPath.resolveSibling("official-selection.marker"),LinkOption.NOFOLLOW_LINKS)
+                    || legacyMarkerExists
+                    || Files.exists(Paths.get("config","qqbind","official"),LinkOption.NOFOLLOW_LINKS)
                     || Files.exists(Paths.get("qqbind","official"),LinkOption.NOFOLLOW_LINKS);
+            removeLegacySelectionMarker(legacyMarker);
             if (officialTrace) {
                 // 官方痕迹存在时只能生成官方占位模板：绝不能生成可运行的 OneBot
                 // 默认配置，否则会在官方配置丢失后静默切回旧身份。
@@ -189,21 +197,28 @@ public class QQBindConfig {
             return;
         }
 
+        removeLegacySelectionMarker(legacyMarker);
         try {
             if (Files.size(configPath) > 1024 * 1024) throw new OfficialException("INVALID_INPUT");
             String raw = Files.readString(configPath, StandardCharsets.UTF_8);
+            loadFailureStage = "JSON 解析";
             JsonObject json = OfficialRuntimeSettings.document(raw);
-            // Remember an explicit official selection even when another field
-            // is invalid; deleting that config must not enable old identities.
-            if (json.has("bindingPlatform") && json.get("bindingPlatform").isJsonPrimitive()
-                    && json.get("bindingPlatform").getAsJsonPrimitive().isString()
-                    && json.get("bindingPlatform").getAsString().equals("qq_official")) persistOfficialSelectionMarker();
             applyConfig(json);
             LOGGER.info("Loaded configuration from {}", configPath);
         } catch (Exception e) {
-            loadError = e instanceof OfficialException official && official.code().equals("RESTART_REQUIRED")
-                    ? "绑定平台或官方来源变更需要维护窗口完整停启，当前运行目标未改变。"
-                    : "配置未应用；请检查 configVersion=2、bindingPlatform、当前平台段，以及字段名、类型和取值范围后重试或完整停启。新版配置的未知顶层字段和跨平台字段也会被拒绝，已验证的运行目标保持不变。";
+            if (e instanceof OfficialException official && official.code().equals("RESTART_REQUIRED")) {
+                loadError = "绑定平台或官方来源变更需要维护窗口完整停启，当前运行目标未改变。";
+            } else {
+                // 只输出错误码/阶段/字段名，不输出字段值，避免令牌、密码进入日志。
+                String code = e instanceof OfficialException official ? official.code()
+                        : e.getClass().getSimpleName();
+                StringBuilder detail = new StringBuilder("错误码 ").append(code);
+                if (loadFailureStage != null) detail.append("，阶段 ").append(loadFailureStage);
+                if (loadFailureHint != null) detail.append("，字段 ").append(loadFailureHint);
+                loadError = "配置未应用（" + detail + "）；请检查 configVersion=2、bindingPlatform、"
+                        + "当前平台段，以及字段名、类型和取值范围后重试或完整停启。"
+                        + "新版配置的未知顶层字段和跨平台字段也会被拒绝，已验证的运行目标保持不变。";
+            }
             LOGGER.error(loadError); // No parser excerpt, secret value, path or cause.
         }
     }
@@ -395,6 +410,7 @@ public class QQBindConfig {
         for (String key : section.keySet()) {
             // 公共字段留在顶层；未知字段也拒绝，避免拼写错误被静默忽略。
             if (COMMON_CONFIG_KEYS.contains(key) || !allowed.contains(key)) {
+                loadFailureHint = "平台段字段 " + key;
                 throw new OfficialException("INVALID_INPUT");
             }
         }
@@ -406,21 +422,34 @@ public class QQBindConfig {
      * 将 JSON 配置应用到静态字段
      */
     private static void applyConfig(JsonObject raw) {
+        loadFailureStage = "顶层字段";
         validateTopLevelKeys(raw);
         // 平台段是新格式；必须显式声明版本，避免半升级配置被当成旧格式猜测。
         if ((raw.has("onebot") || raw.has("qq_official")) && !raw.has("configVersion")) {
+            loadFailureHint = "configVersion";
             throw new OfficialException("INVALID_INPUT");
         }
+        loadFailureStage = "平台段";
         JsonObject json = normalizeConfig(raw);
+        loadFailureStage = "字段取值";
         validateAndNormalizeValues(json);
-        OfficialRuntimeSettings candidate=OfficialRuntimeSettings.parse(json);
+        loadFailureStage = "绑定运行时设置";
+        // 上一阶段校验成功时 loadFailureHint 会残留最后一个字符串字段名，
+        // 这里必须清空，否则平台段解析失败会误报成无关字段。
+        loadFailureHint = null;
+        OfficialRuntimeSettings candidate;
+        try {
+            candidate = OfficialRuntimeSettings.parse(json);
+        } catch (OfficialException e) {
+            if (loadFailureHint == null) loadFailureHint = "当前平台段必填项或取值（含占位符是否已替换）";
+            throw e;
+        }
         // 平台专属字段出现在另一平台的扁平配置里通常意味着平台切换后没清理旧字段，
         // 静默忽略会让人误以为已经生效，因此这里直接拒绝。
+        loadFailureStage = "跨平台字段";
         shiftCheck(json, candidate.official() ? ONEBOT_ONLY_TOP_LEVEL : OFFICIAL_ONLY_TOP_LEVEL);
-        BINDING_RUNTIME.apply(candidate,() -> {
-            if (candidate.official()) persistOfficialSelectionMarker();
-            applyLegacyFields(json, candidate.official());
-        });
+        loadFailureStage = "应用配置";
+        BINDING_RUNTIME.apply(candidate,() -> applyLegacyFields(json, candidate.official()));
     }
 
     private static void validateTopLevelKeys(JsonObject raw) {
@@ -428,13 +457,19 @@ public class QQBindConfig {
         // 为保持可直接升级，这里只对 v2/分段配置严格拒绝未知键，已知字段仍照常校验。
         if (!raw.has("configVersion") && !raw.has("onebot") && !raw.has("qq_official")) return;
         for (String key : raw.keySet()) {
-            if (!TOP_LEVEL_CONFIG_KEYS.contains(key)) throw new OfficialException("INVALID_INPUT");
+            if (!TOP_LEVEL_CONFIG_KEYS.contains(key)) {
+                loadFailureHint = "未知顶层字段 " + key;
+                throw new OfficialException("INVALID_INPUT");
+            }
         }
     }
 
     private static void shiftCheck(JsonObject json, Set<String> forbidden) {
         for (String key : forbidden) {
-            if (json.has(key)) throw new OfficialException("INVALID_INPUT");
+            if (json.has(key)) {
+                loadFailureHint = key + "（当前平台不应出现）";
+                throw new OfficialException("INVALID_INPUT");
+            }
         }
     }
 
@@ -448,7 +483,10 @@ public class QQBindConfig {
                 "qqGroup","groupHint","titleTemplate","subtitleTemplate","actionBarTemplate",
                 "bindSuccessTitle","bindSuccessSubtitle","bindSuccessActionBar","storageMode",
                 "dataDirectory","jdbcUrl","dbUser","dbPassword"}) {
-            if (json.has(name)) requireString(json.get(name));
+            if (json.has(name)) {
+                loadFailureHint = name;
+                requireString(json.get(name));
+            }
         }
         requireNonEmpty(json, "httpBindHost");
         requireNonEmpty(json, "dataFilePath");
@@ -458,17 +496,25 @@ public class QQBindConfig {
         requireInteger(json, "cacheTtlSeconds", 0, Integer.MAX_VALUE);
         requireInteger(json, "dbRetryIntervalSeconds", 1, Integer.MAX_VALUE);
         requireInteger(json, "dbMaxRetries", 0, Integer.MAX_VALUE);
-        if (json.has("enableWhitelistCheck")) requireBoolean(json.get("enableWhitelistCheck"));
+        if (json.has("enableWhitelistCheck")) {
+            loadFailureHint = "enableWhitelistCheck";
+            requireBoolean(json.get("enableWhitelistCheck"));
+        }
         if (json.has("storageMode")) {
             String mode=json.get("storageMode").getAsString();
-            if (!Set.of("local","remote","hybrid").contains(mode)) throw new OfficialException("INVALID_INPUT");
+            if (!Set.of("local","remote","hybrid").contains(mode)) {
+                loadFailureHint = "storageMode";
+                throw new OfficialException("INVALID_INPUT");
+            }
         }
         if (json.has("consoleBannedCommands")) {
+            loadFailureHint = "consoleBannedCommands";
             json.addProperty("consoleBannedCommands", normalizeCommandList(json.get("consoleBannedCommands")));
         }
     }
 
     private static void requireConfigVersion(JsonElement element) {
+        loadFailureHint = "configVersion";
         if (!isNumber(element)) throw new OfficialException("INVALID_INPUT");
         String value=element.getAsString();
         if (!value.matches("[0-9]{1,9}") || Integer.parseInt(value) != CONFIG_VERSION) {
@@ -500,6 +546,7 @@ public class QQBindConfig {
 
     private static void requireNonEmpty(JsonObject json, String name) {
         if (json.has(name) && json.get(name).getAsString().trim().isEmpty()) {
+            loadFailureHint = name;
             throw new OfficialException("INVALID_INPUT");
         }
     }
@@ -508,10 +555,14 @@ public class QQBindConfig {
         if (!json.has(name)) return;
         JsonElement element=json.get(name);
         if (!isNumber(element) || !element.getAsString().matches("[0-9]{1,10}")) {
+            loadFailureHint = name;
             throw new OfficialException("INVALID_INPUT");
         }
         long value=Long.parseLong(element.getAsString());
-        if (value < min || value > max) throw new OfficialException("INVALID_INPUT");
+        if (value < min || value > max) {
+            loadFailureHint = name;
+            throw new OfficialException("INVALID_INPUT");
+        }
     }
 
     /**
@@ -548,20 +599,13 @@ public class QQBindConfig {
         if (result.length() > 2048) throw new OfficialException("INVALID_INPUT");
     }
 
-    /** Sticky refusal marker: missing config must not cold-boot back to OneBot.
-     * It contains no identity/credential and is never used as auth or read back.
-     */
-    private static void persistOfficialSelectionMarker() {
-        Path marker=activeConfigPath().resolveSibling("official-selection.marker");
-        if (Files.exists(marker,LinkOption.NOFOLLOW_LINKS)) return;
+    /** 旧版本写入的官方选择标记；新版改用官方状态目录作为痕迹，升级时自动清理。 */
+    private static void removeLegacySelectionMarker(Path marker) {
         try {
-            Files.createDirectories(marker.getParent());
-            try (FileChannel channel=FileChannel.open(marker,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)) {
-                ByteBuffer buffer=ByteBuffer.wrap("qq_official\n".getBytes(StandardCharsets.US_ASCII));
-                while (buffer.hasRemaining()) channel.write(buffer);
-                channel.force(true);
-            }
-        } catch (Exception e) { throw new OfficialException("STORAGE_ERROR"); }
+            Files.deleteIfExists(marker);
+        } catch (Exception ignored) {
+            // 清理失败不影响启动；标记本身不再被写入。
+        }
     }
 
     private static void applyLegacyFields(JsonObject json, boolean official) {
@@ -623,13 +667,6 @@ public class QQBindConfig {
      */
     private static void createOfficialRecoveryConfig(Path configPath) {
         try {
-            try {
-                persistOfficialSelectionMarker();
-            } catch (Exception e) {
-                // 已有官方状态目录时即使标记写入失败也继续生成模板；日志不带路径或秘密。
-                LOGGER.error("官方恢复模板准备时无法写入选择标记，继续保留 fail-closed。");
-            }
-
             Files.createDirectories(configPath.getParent());
             String nl = System.lineSeparator();
             StringBuilder text = new StringBuilder(4096);
@@ -680,7 +717,7 @@ public class QQBindConfig {
             text.append("    \"serverId\": \"<RESTORE_SERVER_UUID>\",").append(nl);
             text.append("    /* 存储模式：local=本地，hybrid=混合，remote=远程 */").append(nl);
             text.append("    \"storageMode\": \"local\",").append(nl);
-            text.append("    /* 本地状态固定保存在 qqbind/official/ 下的环境/服务器/群子目录，无需配置 */").append(nl);
+            text.append("    /* 本地状态固定保存在 config/qqbind/official/ 下的环境/服务器/群子目录，无需配置 */").append(nl);
             text.append("    /* 中心库状态刷新间隔（秒），0 表示每次维护都刷新 */").append(nl);
             text.append("    \"cacheTtlSeconds\": 60,").append(nl);
             text.append("    /* 维护失败后的首次重试间隔（秒） */").append(nl);
@@ -787,7 +824,7 @@ public class QQBindConfig {
         text.append("    \"storageMode\": \"local\",").append(nl);
         text.append("    /* 本服标识；可留空或保留占位，仅在进程内生成，不写回本文件 */").append(nl);
         text.append("    \"serverId\": \"<SERVER_UUID>\",").append(nl);
-        text.append("    /* 本地绑定数据固定保存在 qqbind/bindings.json，无需配置 */").append(nl);
+        text.append("    /* 本地绑定数据固定保存在 config/qqbind/bindings.json，无需配置 */").append(nl);
         text.append("    /* 内存缓存秒数 */").append(nl);
         text.append("    \"cacheTtlSeconds\": ").append(CACHE_TTL_SECONDS).append(",").append(nl);
         text.append("    /* 数据库重试间隔秒 */").append(nl);
@@ -802,7 +839,7 @@ public class QQBindConfig {
         text.append("    \"dbPassword\": \"<DATABASE_PASSWORD>\"").append(nl);
         text.append("  },").append(nl);
         text.append(nl);
-        text.append("  /* QQ 官方平台配置；切换平台时只需改 bindingPlatform */").append(nl);
+        text.append("  /* QQ 官方平台配置；切换平台时改 bindingPlatform，并填好本段真实值 */").append(nl);
         text.append("  \"qq_official\": {").append(nl);
         text.append("    /* 官方环境 ID */").append(nl);
         text.append("    \"environmentId\": \"<ENVIRONMENT_UUID>\",").append(nl);
@@ -814,7 +851,7 @@ public class QQBindConfig {
         text.append("    \"serverId\": \"<SERVER_UUID>\",").append(nl);
         text.append("    /* 存储模式：local=本地，hybrid=混合，remote=远程 */").append(nl);
         text.append("    \"storageMode\": \"local\",").append(nl);
-        text.append("    /* 本地状态固定保存在 qqbind/official/ 下的环境/服务器/群子目录，无需配置 */").append(nl);
+        text.append("    /* 本地状态固定保存在 config/qqbind/official/ 下的环境/服务器/群子目录，无需配置 */").append(nl);
         text.append("    /* 中心库状态刷新间隔（秒），0 表示每次维护都刷新 */").append(nl);
         text.append("    \"cacheTtlSeconds\": 60,").append(nl);
         text.append("    /* 维护失败后的首次重试间隔（秒） */").append(nl);
@@ -894,7 +931,7 @@ public class QQBindConfig {
      *
      * <p>{groupHint} 是“去哪个群发送”的展示文本：OneBot 取 onebot.groupHint，
      * 留空时回退 qqGroup；官方取 qq_official.groupHint（未配置时为“当前官方群”）。
-     * {bindCommand} 是完整绑定指令（OneBot 为 /绑定 令牌，官方为 /mc bind 令牌），
+     * {bindCommand} 是完整绑定指令（OneBot 与官方均为 /绑定 令牌），
      * 因此同一份模板可以被两个平台复用，不需要额外的群号/指令字段。
      * {qqGroup} 只为旧模板保留，新模板不要再用。
      *

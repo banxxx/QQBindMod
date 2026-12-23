@@ -73,7 +73,7 @@
 | 平台 | 位置 |
 | --- | --- |
 | OneBot | `config/qqbind/bindings.json`（由 `onebot.dataFilePath` 控制） |
-| QQ 官方 | `qqbind/official/<environmentId>/<serverId>/<sha256(bindingGroupId)>/`（由 `dataDirectory` 控制；`local` 模式末尾再追加 `local/`） |
+| QQ 官方 | `config/qqbind/official/<environmentId>/<serverId>/<sha256(bindingGroupId)>/`（由 `dataDirectory` 控制；`local` 模式末尾再追加 `local/`） |
 
 不要把这些运行数据提交到 Git。
 

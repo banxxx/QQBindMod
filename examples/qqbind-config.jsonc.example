@@ -46,7 +46,7 @@ QQBind 配置模板（JSONC）
     "storageMode": "local",
     /* 本服标识；可留空或保留占位，仅在进程内生成，不写回本文件 */
     "serverId": "<SERVER_UUID>",
-    /* 本地绑定数据固定保存在 qqbind/bindings.json，无需配置 */
+    /* 本地绑定数据固定保存在 config/qqbind/bindings.json，无需配置 */
     /* 内存缓存秒数 */
     "cacheTtlSeconds": 60,
     /* 数据库重试间隔秒 */
@@ -61,7 +61,7 @@ QQBind 配置模板（JSONC）
     "dbPassword": "<DATABASE_PASSWORD>"
   },
 
-  /* QQ 官方平台配置；切换平台时只需改 bindingPlatform */
+  /* QQ 官方平台配置；切换平台时改 bindingPlatform，并填好本段真实值 */
   "qq_official": {
     /* 官方环境 ID */
     "environmentId": "<ENVIRONMENT_UUID>",
@@ -73,7 +73,7 @@ QQBind 配置模板（JSONC）
     "serverId": "<SERVER_UUID>",
     /* 存储模式：local=本地，hybrid=混合，remote=远程 */
     "storageMode": "local",
-    /* 本地状态固定保存在 qqbind/official/ 下的环境/服务器/群子目录，无需配置 */
+    /* 本地状态固定保存在 config/qqbind/official/ 下的环境/服务器/群子目录，无需配置 */
     /* 中心库状态刷新间隔（秒），0 表示每次维护都刷新 */
     "cacheTtlSeconds": 60,
     /* 维护失败后的首次重试间隔（秒） */

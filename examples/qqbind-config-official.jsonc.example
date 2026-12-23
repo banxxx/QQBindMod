@@ -47,7 +47,7 @@ QQBind QQ 官方平台配置模板（JSONC）
     "serverId": "<SERVER_UUID>",
     /* 存储模式：local=本地，hybrid=混合，remote=远程 */
     "storageMode": "local",
-    /* 本地状态固定保存在 qqbind/official/ 下的环境/服务器/群子目录，无需配置 */
+    /* 本地状态固定保存在 config/qqbind/official/ 下的环境/服务器/群子目录，无需配置 */
     /* 中心库状态刷新间隔（秒），0 表示每次维护都刷新 */
     "cacheTtlSeconds": 60,
     /* 维护失败后的首次重试间隔（秒） */

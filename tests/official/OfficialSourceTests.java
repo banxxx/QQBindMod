@@ -174,13 +174,21 @@ public final class OfficialSourceTests {
                 c.sync(OP,effects("committed")); check(calls.get() == count && c.source.mirror().activeGames(USER).equals(Set.of("player_a")));
             }
         });
-        test("snapshot_rejects_writable_autocommit_or_wrong_isolation_without_promoting",() -> {
-            for (String reason : List.of("writable","autocommit","isolation")) {
+        test("snapshot_rejects_autocommit_or_wrong_isolation_without_promoting",() -> {
+            for (String reason : List.of("autocommit","isolation")) {
                 try (Case c=new Case()) {
                     SnapshotDb db=new SnapshotDb(); db.readOnly=!reason.equals("writable"); db.autoCommit=reason.equals("autocommit");
                     if (reason.equals("isolation")) db.isolation=java.sql.Connection.TRANSACTION_READ_COMMITTED;
                     expect("NOT_SUPPORTED",() -> c.source.snapshots(db::open).load()); check(db.calls.isEmpty() && db.closes == 1 && db.commits == 0);
                 }
+            }
+        });
+        test("tidb_snapshot_without_readonly_marker_still_uses_selects_only",() -> {
+            try (Case c=new Case()) {
+                SnapshotDb db=new SnapshotDb(); db.readOnly=false;
+                c.source.merge(c.source.snapshots(db::open).load());
+                check(c.source.mirror().isBoundFast("Player_B"));
+                check(db.calls.stream().allMatch(call -> call.sql().startsWith("SELECT ")) && db.commits==0);
             }
         });
         test("schema_missing_operation_uncommitted_or_tampered_result_never_publishes_partial",() -> {

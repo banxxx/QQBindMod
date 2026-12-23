@@ -36,14 +36,14 @@ public final class OfficialCenterTests {
         JsonObject metadata = fixture.getAsJsonObject("metadata").deepCopy(), row = operation("committed");
         final List<String> sql = new ArrayList<>(); final Map<Integer,String> parameters = new TreeMap<>();
         final Map<String,String> raw = new HashMap<>(); int opens, rollbacks, closes, connects; boolean duplicate;
-        String failure; int errno; String connectedUrl; Properties connectedOptions;
+        String failure; int errno; String connectedUrl; Properties connectedOptions; SQLException readOnlyFailure;
         final Connection connection = proxy(Connection.class,(p,m,a) -> {
             switch (m.getName()) {
                 case "createStatement": return statement(false);
                 case "prepareStatement": check(a[0].equals(OfficialJdbcCenter.LOOKUP)); return statement(true);
                 case "rollback": rollbacks++; return null;
                 case "close": closes++; return null;
-                case "setReadOnly": check(a[0].equals(true)); return null;
+                case "setReadOnly": check(a[0].equals(true)); if (readOnlyFailure!=null) throw readOnlyFailure; return null;
                 case "setAutoCommit": check(a[0].equals(false)); return null;
                 case "setTransactionIsolation": check(a[0].equals(Connection.TRANSACTION_REPEATABLE_READ)); return null;
                 default: return unused(m);
@@ -119,12 +119,57 @@ public final class OfficialCenterTests {
     static void validate(JsonObject metadata) {
         OfficialCenterSchema.validate(metadata.getAsJsonArray("tables"),metadata.getAsJsonArray("columns"),metadata.getAsJsonArray("indexes"),metadata.getAsJsonObject("session"));
     }
+    static void useTidbIndexMetadata(JsonObject metadata) {
+        // TiDB information_schema.STATISTICS declares NON_UNIQUE as varchar(1).
+        for (JsonElement value : metadata.getAsJsonArray("indexes")) {
+            JsonObject row=value.getAsJsonObject(); row.addProperty("non_unique",row.get("non_unique").getAsString());
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1) throw new IllegalArgumentException("Explicit synthetic fixture path required");
         fixture = OfficialModState.parse(Files.readString(Path.of(args[0]))).getAsJsonObject(); check(fixture.get("synthetic").getAsBoolean());
         test("shared_schema_matches_python_and_validates", () -> {
             check(OfficialCenterSchema.spec().equals(fixture.get("schema_spec"))); validate(fixture.getAsJsonObject("metadata"));
+        });
+        test("jdbc_accepts_tidb_string_non_unique_metadata", () -> {
+            Fake f=new Fake(); useTidbIndexMetadata(f.metadata);
+            check(f.center().find(OP).state().equals("COMMITTED"));
+            check(f.sql.contains(OfficialJdbcCenter.LOOKUP) && f.closes==1);
+        });
+        test("schema_accepts_digit_string_index_positions", () -> {
+            JsonObject meta=fixture.getAsJsonObject("metadata").deepCopy(); useTidbIndexMetadata(meta);
+            for (JsonElement value : meta.getAsJsonArray("indexes")) {
+                JsonObject row=value.getAsJsonObject(); row.addProperty("seq_in_index",row.get("seq_in_index").getAsString());
+            }
+            validate(meta);
+        });
+        test("schema_rejects_malformed_or_overflowing_index_integers", () -> {
+            List<JsonElement> invalid=new ArrayList<>(List.of(JsonNull.INSTANCE,new JsonPrimitive(true),new JsonPrimitive(false),
+                    new JsonPrimitive(1.5),new JsonPrimitive(new java.math.BigInteger("18446744073709551616"))));
+            for (String value : List.of("","-1","+1"," 1","1 ","1.0","1e0","\u0661","9223372036854775808","18446744073709551616"))
+                invalid.add(new JsonPrimitive(value));
+            for (String field : List.of("non_unique","seq_in_index")) for (JsonElement value : invalid) {
+                JsonObject meta=fixture.getAsJsonObject("metadata").deepCopy();
+                meta.getAsJsonArray("indexes").get(0).getAsJsonObject().add(field,value);
+                expect("SCHEMA_MISMATCH",() -> validate(meta));
+            }
+        });
+        test("tidb_metadata_still_rejects_index_drift", () -> {
+            for (String change : List.of("uniqueness","range","sequence","prefix","column","missing","extra_unique")) {
+                JsonObject meta=fixture.getAsJsonObject("metadata").deepCopy(); useTidbIndexMetadata(meta);
+                JsonArray indexes=meta.getAsJsonArray("indexes"); JsonObject first=indexes.get(0).getAsJsonObject();
+                switch (change) {
+                    case "uniqueness" -> first.addProperty("non_unique","1");
+                    case "range" -> first.addProperty("non_unique","2");
+                    case "sequence" -> first.addProperty("seq_in_index","0");
+                    case "prefix" -> first.addProperty("sub_part",8);
+                    case "column" -> first.addProperty("column_name","qq");
+                    case "missing" -> indexes.remove(0);
+                    case "extra_unique" -> { JsonObject extra=first.deepCopy(); extra.addProperty("index_name","bad_unique_user"); extra.addProperty("column_name","qq"); indexes.add(extra); }
+                }
+                expect("SCHEMA_MISMATCH",() -> validate(meta));
+            }
         });
         test("shared_canonical_intents_match_bytes_and_sha256", () -> {
             for (JsonElement value : fixture.getAsJsonArray("canonical_cases")) {
@@ -251,6 +296,14 @@ public final class OfficialCenterTests {
         test("factory_connector_failure_is_sanitized_and_never_retried", () -> {
             Fake f=new Fake(); f.failure="connect";
             expect("UNAUTHORIZED",() -> new OfficialJdbcConnections(f.driver(),OfficialCenterTests::settings,() -> true).open()); check(f.connects == 1);
+        });
+        test("tidb_readonly_noop_is_optional_but_connection_errors_are_not",() -> {
+            Fake tidb=new Fake(); tidb.readOnlyFailure=new SQLException("SYNTHETIC_PRIVATE_TIDB","42000",1235);
+            check(new OfficialJdbcConnections(tidb.driver(),OfficialCenterTests::settings,() -> true).open()==tidb.connection);
+            Fake lost=new Fake(); lost.readOnlyFailure=new SQLException("SYNTHETIC_PRIVATE_LOST","08006",0);
+            expect("DB_UNAVAILABLE",() -> new OfficialJdbcConnections(lost.driver(),OfficialCenterTests::settings,() -> true).open());
+            check(lost.closes==1);
+            check(org.slf4j.LoggerFactory.messages.stream().noneMatch(message -> message.contains("SYNTHETIC_PRIVATE")));
         });
         System.out.println("Official center: " + passed + " tests passed");
     }

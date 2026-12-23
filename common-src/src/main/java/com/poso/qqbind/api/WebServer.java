@@ -584,12 +584,23 @@ public class WebServer {
                 throw new InvalidParameterException("缺少 enabled 字段（true/false）");
             }
             boolean enabled = json.get("enabled").getAsBoolean();
-            boolean persisted = QQBindConfig.setWhitelistCheck(enabled);
+            // 官方模式下旧 setWhitelistCheck 会直接返回 false 且不改内存值，导致面板显示
+            // 已开启、实际登录校验仍关闭。这里按当前绑定平台走各自的安全入口。
+            boolean official = QQBindConfig.isOfficialBindingSelected();
+            boolean persisted = official
+                    ? QQBindConfig.applyOfficialWhitelistCheck(enabled)
+                    : QQBindConfig.setWhitelistCheck(enabled);
 
             int online = 0;
             int released = 0;
             try {
-                if (enabled) {
+                if (official) {
+                    // 官方模式只重校验登录限制，不触碰旧 BindingManager。
+                    int[] counts = MainThread.call(3000,
+                            s -> PlayerStateManager.revalidateOfficialWhitelist(enabled));
+                    online = counts[0];
+                    released = counts[1];
+                } else if (enabled) {
                     // 打开：让在线玩家重新按绑定状态判定（未绑定的当场重新受限）
                     bindingManager.revalidateOnlinePlayers();
                     online = MainThread.call(3000, s -> s.getPlayerList().getPlayers().size());

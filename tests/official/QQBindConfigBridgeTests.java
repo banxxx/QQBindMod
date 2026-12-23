@@ -59,6 +59,13 @@ public final class QQBindConfigBridgeTests {
                 QQBindConfig.reload(); check(QQBindConfig.getLoadError() != null && QQBindConfig.API_TOKEN.equals("SYNTHETIC_LEGACY_TOKEN"));
                 check(org.slf4j.LoggerFactory.messages.stream().noneMatch(s -> s.contains("SYNTHETIC_PRIVATE")));
             });
+            test("legacy_storage_failure_is_contained_instead_of_aborting_startup",() -> {
+                check(BindingBootstrap.stop());
+                check(BindingBootstrap.start(() -> () -> { throw new NoClassDefFoundError("synthetic missing driver"); }) == null);
+                check(!BindingBootstrap.legacyActive()
+                        && BindingBootstrap.status().equals("binding_blocked_STORAGE_ERROR")
+                        && BindingBootstrap.statusSummary().contains("binding_blocked_STORAGE_ERROR"));
+            });
             test("live_platform_switch_is_rejected_and_old_target_stays_selected",() -> {
                 write(OfficialRuntimeTests.config()); QQBindConfig.reload();
                 check(QQBindConfig.getLoadError() != null && QQBindConfig.isLegacyBindingEnabled() && QQBindConfig.API_TOKEN.equals("SYNTHETIC_LEGACY_TOKEN"));
@@ -117,6 +124,7 @@ public final class QQBindConfigBridgeTests {
                 check(!Files.exists(config) && Files.exists(marker));
                 QQBindConfig.load();
                 check(QQBindConfig.getLoadError() != null && !QQBindConfig.isLegacyBindingEnabled() && !QQBindConfig.isOfficialBindingSelected());
+                check(!Files.exists(marker));
                 check(Files.exists(config));
                 String generatedText=Files.readString(config), beforeRetry=generatedText;
                 JsonObject generated=OfficialRuntimeSettings.document(generatedText);
@@ -133,6 +141,17 @@ public final class QQBindConfigBridgeTests {
                 check(QQBindConfig.getLoadError() != null && !QQBindConfig.isLegacyBindingEnabled() && Files.readString(config).equals(beforeRetry));
                 check(BindingBootstrap.start(() -> { throw new AssertionError("Missing official config must not initialize old storage"); }) == null);
                 check(BindingBootstrap.stop());
+            });
+            test("official_state_under_config_is_detected_when_config_is_missing",() -> {
+                Files.deleteIfExists(config);
+                Path marker=config.resolveSibling("official-selection.marker");
+                Files.deleteIfExists(marker);
+                Files.createDirectories(cwd.resolve("config/qqbind/official/synthetic-scope"));
+                QQBindConfig.load();
+                check(QQBindConfig.getLoadError()!=null && Files.exists(config));
+                JsonObject generated=OfficialRuntimeSettings.document(Files.readString(config));
+                check(generated.get("bindingPlatform").getAsString().equals("qq_official"));
+                check(!QQBindConfig.isLegacyBindingEnabled());
             });
         } else if (args[1].equals("fresh")) {
             test("fresh_missing_config_generates_a_valid_onebot_default",() -> {
@@ -217,7 +236,7 @@ public final class QQBindConfigBridgeTests {
                 check(QQBindConfig.SERVER_ID.equals(S.serverId()) && QQBindConfig.STORAGE_MODE.equals("hybrid"));
                 check(QQBindConfig.OFFICIAL_GROUP_HINT.equals("987654321"));
                 check(QQBindConfig.DATA_FILE_PATH.equals("qqbind/bindings.json") && QQBindConfig.CACHE_TTL_SECONDS == 60);
-                check(Files.exists(config.resolveSibling("official-selection.marker")));
+                check(!Files.exists(config.resolveSibling("official-selection.marker")));
             });
 
             test("official_local_keeps_database_fields_but_never_connects",() -> {
@@ -323,8 +342,8 @@ public final class QQBindConfigBridgeTests {
                 withTemplates.addProperty("actionBarTemplate","§c去{groupHint}发 {bindCommand}");
                 write(withTemplates); QQBindConfig.reload();
                 check(QQBindConfig.getLoadError()==null && QQBindConfig.isLegacyBindingEnabled());
-                check(QQBindConfig.formatMessage(QQBindConfig.SUBTITLE_TEMPLATE,"123456","当前官方群","/mc bind 123456")
-                        .equals("§e去当前官方群发 /mc bind 123456"));
+                check(QQBindConfig.formatMessage(QQBindConfig.SUBTITLE_TEMPLATE,"123456","当前官方群","/绑定 123456")
+                        .equals("§e去当前官方群发 /绑定 123456"));
                 check(QQBindConfig.formatMessage(QQBindConfig.ACTION_BAR_TEMPLATE,"123456","123456789","/绑定 123456")
                         .equals("§c去123456789发 /绑定 123456"));
 

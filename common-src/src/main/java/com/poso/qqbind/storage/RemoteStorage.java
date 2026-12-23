@@ -49,8 +49,8 @@ public class RemoteStorage implements DataStorage {
         // 尝试手动加载 MySQL 驱动
         try {
             Class.forName("com.mysql.cj.jdbc.Driver");
-        } catch (ClassNotFoundException e) {
-            LOGGER.error("❌ MySQL JDBC Driver NOT found in classpath!", e);
+        } catch (ClassNotFoundException | LinkageError e) {
+            LOGGER.error("❌ MySQL JDBC Driver NOT found in classpath! ({})", e.getClass().getSimpleName());
             // 此时后续连接必然失败，但我们可以继续尝试（可能会再次抛出异常）
         }
 
@@ -77,9 +77,11 @@ public class RemoteStorage implements DataStorage {
             // TiDB 需要的 SSL 参数已在 JDBC URL 中设置，无需额外配置
 
             dataSource = new HikariDataSource(config);
-        } catch (Exception e) {
-            // 降级：仅使用本地 JSON
+        } catch (Throwable e) {
+            // 降级：仅使用本地 JSON。必须连 LinkageError 一起兜住：连接池/驱动类
+            // 缺失时若让 Error 冒泡，会直接中断模组整段初始化（WebServer 也不再启动）。
             dataSource = null;
+            LOGGER.error("数据库连接池初始化失败，降级为本地 JSON 存储: {}", e.getClass().getSimpleName());
         }
     }
 

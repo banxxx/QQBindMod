@@ -49,6 +49,9 @@ public class FabricModInitializer implements ModInitializer {
 
         // 2. 加载配置（若不存在则创建默认配置）
         QQBindConfig.load();
+        LOGGER.info("QQBind 配置状态: officialSelected={} whitelist={} configLoadFailed={}",
+                QQBindConfig.isOfficialBindingSelected(), QQBindConfig.ENABLE_WHITELIST_CHECK,
+                QQBindConfig.getLoadError() != null);
 
         // 3. 初始化玩家活动管理器
         try {
@@ -58,19 +61,29 @@ public class FabricModInitializer implements ModInitializer {
         }
         // 4. 初始化存储和绑定管理器
         // 根据配置选择存储实现
-        bindingManager = BindingBootstrap.start(() -> {
-            DataStorage storage;
-            String mode = QQBindConfig.STORAGE_MODE;
-            if ("remote".equalsIgnoreCase(mode) || "hybrid".equalsIgnoreCase(mode)) {
-                storage = new RemoteStorage();
-                LOGGER.info("Using RemoteStorage (mode: {})", mode);
-            } else {
-                storage = new JsonStorage();
-                LOGGER.info("Using local JsonStorage");
-            }
+        try {
+            bindingManager = BindingBootstrap.start(() -> {
+                DataStorage storage;
+                String mode = QQBindConfig.STORAGE_MODE;
+                if ("remote".equalsIgnoreCase(mode) || "hybrid".equalsIgnoreCase(mode)) {
+                    storage = new RemoteStorage();
+                    LOGGER.info("Using RemoteStorage (mode: {})", mode);
+                } else {
+                    storage = new JsonStorage();
+                    LOGGER.info("Using local JsonStorage");
+                }
 
-            return storage;
-        });
+                return storage;
+            });
+        } catch (Throwable error) {
+            bindingManager = null;
+            LOGGER.error("绑定运行时启动异常，登录校验不可用: {}", error.toString());
+        }
+        LOGGER.info("绑定配置状态: platform={}, whitelistCheck={}, configLoadFailed={}",
+                QQBindConfig.isOfficialBindingSelected() ? "qq_official"
+                        : QQBindConfig.isLegacyBindingEnabled() ? "onebot" : "unavailable",
+                QQBindConfig.ENABLE_WHITELIST_CHECK, QQBindConfig.getLoadError() != null);
+        LOGGER.info("绑定运行时状态: {}", BindingBootstrap.statusSummary());
 
         // 5. 启动 HTTP API 服务
         webServer = new WebServer(bindingManager);
@@ -103,6 +116,8 @@ public class FabricModInitializer implements ModInitializer {
             try { FabricOfficialWhitelist.install(server); }
             catch (com.poso.qqbind.official.OfficialException error) {
                 LOGGER.warn("Official whitelist bridge unavailable: {}",error.code());
+            } catch (RuntimeException | LinkageError error) {
+                LOGGER.warn("Official whitelist bridge unavailable: {}",error.getClass().getSimpleName());
             }
             TickTracker.reset();
             LOGGER.info("Fabric server instance cached.");

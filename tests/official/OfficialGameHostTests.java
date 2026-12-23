@@ -24,10 +24,37 @@ final class OfficialGameHostTests {
     private static final String AUTH = "Bearer " + OfficialRuntimeTests.TOKEN;
 
     private static ServerPlayer join(MinecraftServer server, UUID uuid, String name) {
+        return join(server, uuid, name, null);
+    }
+
+    private static ServerPlayer join(MinecraftServer server, UUID uuid, String name, GameType initialMode) {
         var player = new ServerPlayer(uuid, name);
+        if (initialMode != null) player.mode = initialMode;
         server.getPlayerList().put(player);
         check(PlayerStateManager.handleRuntimeLogin(player));
         return player;
+    }
+
+    private static JsonObject activeSync(String gameId, String userId) {
+        JsonObject sync = S.wire(), effect = new JsonObject();
+        effect.addProperty("game_id", gameId);
+        effect.addProperty("game_key", gameId.toLowerCase(java.util.Locale.ROOT));
+        effect.addProperty("state", "active");
+        effect.addProperty("revision", "1");
+        effect.addProperty("user_id", userId);
+        var effects = new com.google.gson.JsonArray();
+        effects.add(effect);
+        sync.add("effects", effects);
+        sync.addProperty("operation_id", UUID.randomUUID().toString());
+        return sync;
+    }
+
+    private static void tickUntilReleased(ServerPlayer player) throws InterruptedException {
+        for (int attempt = 0; attempt < 400 && PlayerStateManager.isRestricted(player); attempt++) {
+            BindingBootstrap.tickOfficial();
+            Thread.sleep(20);
+        }
+        check(!PlayerStateManager.isRestricted(player));
     }
 
     private static void quit(ServerPlayer player) {
@@ -35,12 +62,13 @@ final class OfficialGameHostTests {
         player.connection.accepting = false;
     }
 
-    /** 官方提示与 OneBot 共用模板，绑定码现在夹在整句提示里，取最后一个独立的 6 位数字。 */
+    /** 官方提示与 OneBot 共用模板，绑定码夹在整句提示里；取独立的 6 位 Crockford Base32 绑定码。 */
     private static String subtitle(ServerPlayer player) {
         String code = null;
         for (var packet : player.connection.packets) {
             if (!(packet instanceof ClientboundSetSubtitleTextPacket subtitle)) continue;
-            var matcher = java.util.regex.Pattern.compile("(?<![0-9])([0-9]{6})(?![0-9])").matcher(subtitle.text().text());
+            var matcher = java.util.regex.Pattern.compile("(?<![0-9A-Za-z])([0-9A-HJKMNP-TV-Z]{6})(?![0-9A-Za-z])")
+                    .matcher(subtitle.text().text().toUpperCase(java.util.Locale.ROOT));
             if (matcher.find()) code = matcher.group(1);
         }
         return code;
@@ -56,6 +84,14 @@ final class OfficialGameHostTests {
         return call(io, "token/validate", body).body().get("code").getAsString();
     }
 
+    private static final class ObfuscatedTagsPlayer {
+        public java.util.Set<String> m_19880_() { return java.util.Set.of(); }
+    }
+
+    private static final class IntermediaryTagsPlayer {
+        public java.util.Set<String> method_5752() { return java.util.Set.of(); }
+    }
+
     static void run() throws Exception {
         MinecraftServer server = new MinecraftServer();
         ServerProviderHolder.server = server;
@@ -67,6 +103,12 @@ final class OfficialGameHostTests {
                 Thread.sleep(10);
             }
             check(BindingBootstrap.officialSnapshotReady());
+            test("player_tag_lookup_accepts_obfuscated_runtime_method_names", () -> {
+                var resolver = PlayerStateManager.class.getDeclaredMethod("resolvePlayerTagsMethod", Class.class);
+                resolver.setAccessible(true);
+                check(((java.lang.reflect.Method) resolver.invoke(null, ObfuscatedTagsPlayer.class)).getName().equals("m_19880_"));
+                check(((java.lang.reflect.Method) resolver.invoke(null, IntermediaryTagsPlayer.class)).getName().equals("method_5752"));
+            });
             test("official_game_login_gets_a_code_validated_by_the_same_session", () -> {
                 var player = join(server, new UUID(1, 1), "Player_A");
                 check(PlayerStateManager.isRestricted(player) && player.mode == GameType.SPECTATOR);
@@ -155,6 +197,47 @@ final class OfficialGameHostTests {
                 check(!PlayerStateManager.isRestricted(bound) && bound.mode == GameType.CREATIVE && bound.connection.packets.isEmpty());
                 quit(bound);
             });
+            test("online_bind_releases_restricted_player_to_saved_mode", () -> {
+                var player = join(server, new UUID(1, 10), "Player_Online", GameType.SURVIVAL);
+                check(PlayerStateManager.isRestricted(player) && player.mode == GameType.SPECTATOR);
+                check(player.savedTags().stream().anyMatch(tag -> tag.startsWith("qqbind-official-restriction-v1:")));
+                check(call(io, "sync", activeSync("Player_Online", "SYNTHETIC_USER_ONLINE"))
+                        .body().get("success").getAsBoolean());
+                tickUntilReleased(player);
+                check(player.mode == GameType.SURVIVAL && player.savedTags().isEmpty());
+                quit(player);
+            });
+            test("stale_spectator_without_marker_is_released_to_survival", () -> {
+                var player = join(server, new UUID(1, 11), "Player_Stale", GameType.SPECTATOR);
+                check(PlayerStateManager.isRestricted(player) && player.mode == GameType.SPECTATOR);
+                check(call(io, "sync", activeSync("Player_Stale", "SYNTHETIC_USER_STALE"))
+                        .body().get("success").getAsBoolean());
+                tickUntilReleased(player);
+                check(player.mode == GameType.SURVIVAL && player.savedTags().isEmpty());
+                quit(player);
+            });
+            test("legacy_spectator_marker_is_restored_to_survival_on_bound_login", () -> {
+                var settings = OfficialRuntimeSettings.parse(OfficialRuntimeTests.config());
+                UUID playerId = new UUID(1, 12);
+                String marker = settings.restrictionMarker(playerId.toString(), "SPECTATOR");
+                check(call(io, "sync", activeSync("Player_Legacy", "SYNTHETIC_USER_LEGACY"))
+                        .body().get("success").getAsBoolean());
+                var player = new ServerPlayer(playerId, "Player_Legacy",
+                        new net.minecraft.server.network.ServerGamePacketListenerImpl(), java.util.Set.of(marker));
+                player.mode = GameType.SPECTATOR;
+                server.getPlayerList().put(player);
+                check(PlayerStateManager.handleRuntimeLogin(player));
+                check(!PlayerStateManager.isRestricted(player) && player.mode == GameType.SURVIVAL);
+                check(player.savedTags().isEmpty());
+                quit(player);
+            });
+            test("bound_spectator_login_without_marker_falls_back_to_survival", () -> {
+                check(call(io, "sync", activeSync("Player_Stuck", "SYNTHETIC_USER_STUCK"))
+                        .body().get("success").getAsBoolean());
+                var player = join(server, new UUID(1, 13), "Player_Stuck", GameType.SPECTATOR);
+                check(!PlayerStateManager.isRestricted(player) && player.mode == GameType.SURVIVAL);
+                quit(player);
+            });
             test("signed_scope_marker_restores_only_its_saved_mode_after_restart", () -> {
                 var settings = OfficialRuntimeSettings.parse(OfficialRuntimeTests.config());
                 UUID playerId = new UUID(1, 8);
@@ -166,10 +249,10 @@ final class OfficialGameHostTests {
                 check(!BindingBootstrap.officialSnapshotReady());
                 String forged = marker.substring(0, marker.length() - 1) + (marker.endsWith("0") ? "1" : "0");
                 var attacker = new ServerPlayer(playerId, "Player_B", new net.minecraft.server.network.ServerGamePacketListenerImpl(), java.util.Set.of(forged));
-                attacker.mode = GameType.SPECTATOR;
+                attacker.mode = GameType.SURVIVAL;
                 server.getPlayerList().put(attacker);
                 check(PlayerStateManager.handleRuntimeLogin(attacker));
-                check(attacker.mode == GameType.SPECTATOR && !PlayerStateManager.isRestricted(attacker));
+                check(attacker.mode == GameType.SURVIVAL && !PlayerStateManager.isRestricted(attacker));
                 quit(attacker);
 
                 var reconnect = new ServerPlayer(playerId, "Player_B", new net.minecraft.server.network.ServerGamePacketListenerImpl(), java.util.Set.of(marker));
